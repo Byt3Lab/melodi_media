@@ -1,0 +1,13 @@
+{
+  "name": "melodi_media",
+  "title": "MELODI Médiathèque Numérique",
+  "version": "1.0.0",
+  "description": "Médiathèque centrale, stockage et gestion unifiée des fichiers, images, documents et assets multimédia.",
+  "author": "BYT3LAB",
+  "category": "system",
+  "icon": "perm_media",
+  "depends": [
+    "base"
+  ],
+  "depends_python": []
+}
