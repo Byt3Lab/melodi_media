@@ -49,6 +49,8 @@ class MelodiMediaModule(ApplicationModule):
         self.add_action("get_media_info", self.action_get_media_info)
         self.add_action("get_media_url", self.action_get_media_url)
         self.add_action("resolve_media_batch", self.action_resolve_media_batch)
+        self.add_action("upload_media", self.action_upload_media)
+        self.add_action("delete_media", self.action_delete_media)
 
         # 4. Navigation
         self.add_navigation()
@@ -83,6 +85,29 @@ class MelodiMediaModule(ApplicationModule):
         entities = payload.get("entities", [])
         fields = payload.get("fields", {})
         return await MediaResolver.resolve(self.app, entities, fields)
+
+    async def action_upload_media(self, payload: dict):
+        file_obj = payload.get("file")
+        if file_obj is None:
+            return None
+        return await self.media_service.upload_media(
+            file=file_obj,
+            title=payload.get("title"),
+            alt_text=payload.get("alt_text"),
+            caption=payload.get("caption"),
+            description=payload.get("description"),
+            module_name=payload.get("module_name"),
+            entity_type=payload.get("entity_type"),
+            entity_id=payload.get("entity_id"),
+            user_id=payload.get("user_id"),
+            storage_backend=payload.get("storage_backend"),
+        )
+
+    async def action_delete_media(self, payload: dict | str):
+        media_id = payload.get("media_id") if isinstance(payload, dict) else payload
+        if not media_id:
+            return False
+        return await self.media_service.delete_media(media_id)
 
 
 module = MelodiMediaModule()
