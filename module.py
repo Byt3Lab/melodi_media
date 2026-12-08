@@ -1,113 +1,180 @@
 from __future__ import annotations
 
 from typing import Any
+
 from core.module import ApplicationModule, Permission
+from modules.melodi_media.config import MediaTables
 from modules.melodi_media.controllers.api import MediaAPIController
 from modules.melodi_media.controllers.web import MediaWebController
-from modules.melodi_media.services.media_service import MediaService
-from modules.melodi_media.services.media_resolver import MediaResolver
+from modules.melodi_media.services import MediaService
 
 
 class MelodiMediaModule(ApplicationModule):
-    def __init__(self):
+    """Module d'infrastructure autonome de médiathèque unifiée."""
+
+    def __init__(self) -> None:
         super().__init__(name="melodi_media", router_name="melodi_media")
         self.media_service: MediaService | None = None
 
-    def _get_permissions(self):
+    def _get_permissions(self) -> list[Permission]:
         return [
             Permission(self, "media:read", description="Consulter la médiathèque"),
-            Permission(self, "media:upload", description="Téléverser des médias"),
-            Permission(self, "media:manage", description="Gérer et modifier les métadonnées des médias"),
-            Permission(self, "media:download", description="Télécharger des médias"),
-            Permission(self, "media:delete", description="Supprimer des médias")
+            Permission(self, "media:upload", description="Téléverser des fichiers médias"),
+            Permission(self, "media:manage", description="Modifier les métadonnées des médias"),
+            Permission(self, "media:delete", description="Supprimer des fichiers médias"),
         ]
 
-    async def load(self):
-        self.media_service = MediaService(self)
+    async def run_dev_migrations(self) -> None:
+        from modules.melodi_media.models import MediaModel
 
-        # 1. Routes API
-        self.api_router.add_route("/media", MediaAPIController.list_media_api, methods=["GET"])
-        self.api_router.add_route("/media/storage-services", MediaAPIController.list_storage_services_api, methods=["GET"])
-        self.api_router.add_route("/media/<media_id>", MediaAPIController.get_media_api, methods=["GET"])
-        self.api_router.add_route("/media/upload", MediaAPIController.upload_media_api, methods=["POST"])
-        self.api_router.add_route("/media/<media_id>/update", MediaAPIController.update_media_api, methods=["POST"])
-        self.api_router.add_route("/media/<media_id>/delete", MediaAPIController.delete_media_api, methods=["POST", "DELETE"])
+        await self.app.db.create_all([MediaModel])
 
-        self.api_admin_router.add_route("/media", MediaAPIController.list_media_api, methods=["GET"])
-        self.api_admin_router.add_route("/media/storage-services", MediaAPIController.list_storage_services_api, methods=["GET"])
-        self.api_admin_router.add_route("/media/<media_id>", MediaAPIController.get_media_api, methods=["GET"])
-        self.api_admin_router.add_route("/media/upload", MediaAPIController.upload_media_api, methods=["POST"])
-        self.api_admin_router.add_route("/media/<media_id>/update", MediaAPIController.update_media_api, methods=["POST"])
-        self.api_admin_router.add_route("/media/<media_id>/delete", MediaAPIController.delete_media_api, methods=["POST", "DELETE"])
-
-        # 2. Routes Web
-        self.admin_router.add_route("/", MediaWebController.index, methods=["GET"])
-        self.public_router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
-        self.app.public_router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
-
-        # 3. Actions Hooks
+    def _register_actions(self) -> None:
+        self.add_action("media.list", self.action_list_media)
+        self.add_action("media.get", self.action_get_media_info)
+        self.add_action("media.upload", self.action_upload_media)
+        self.add_action("media.delete", self.action_delete_media)
+        self.add_action("media.resolve", self.action_resolve_batch)
+        # Alias rétrocompatibles
         self.add_action("get_media_info", self.action_get_media_info)
         self.add_action("get_media_url", self.action_get_media_url)
-        self.add_action("resolve_media_batch", self.action_resolve_media_batch)
+        self.add_action("resolve_media_batch", self.action_resolve_batch)
         self.add_action("upload_media", self.action_upload_media)
         self.add_action("delete_media", self.action_delete_media)
 
-        # 4. Navigation
-        self.add_navigation()
+    def _register_routes(self) -> None:
+        for router in (self.api_router, self.api_admin_router):
+            router.add_route("/stats", MediaAPIController.stats, methods=["GET"])
+            router.add_route("/media", MediaAPIController.list_media, methods=["GET"])
+            router.add_route("/media/upload", MediaAPIController.upload_media, methods=["POST"])
+            router.add_route("/media/resolve", MediaAPIController.resolve_batch, methods=["POST"])
+            router.add_route("/media/<media_id>", MediaAPIController.get_media, methods=["GET"])
+            router.add_route("/media/<media_id>", MediaAPIController.update_media, methods=["PUT"])
+            router.add_route("/media/<media_id>", MediaAPIController.delete_media, methods=["DELETE"])
 
-    def add_navigation(self):
-        self.app.registry.add_nav_item(
-            {
-                "id": "nav_melodi_media",
-                "label": "Médiathèque",
-                "icon": "name=perm_media&fill=white",
-                "url": "/admin/melodi_media/",
-                "priority": 55,
-                "required_permission": "melodi_media.media:read",
-                "module_name": self.name
-            },
-            zone="admin_sidebar"
+        self.admin_router.add_route("", MediaWebController.index, methods=["GET"])
+        self.admin_router.add_route("/", MediaWebController.index, methods=["GET"])
+        self.public_router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
+        if getattr(self.app, "public_router", None):
+            self.app.public_router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
+
+    def _register_navigation(self) -> None:
+        perm_read = "melodi_media.media:read"
+        self.register_navigation(
+            id="melodi_media_root",
+            label="Médiathèque",
+            icon="name=perm_media&fill=white",
+            url="/admin/melodi_media/#/all",
+            priority=55,
+            required_permission=perm_read,
+            children=[
+                {
+                    "id": "melodi_media_all",
+                    "label": "Tous les fichiers",
+                    "icon": "name=folder_open&fill=white",
+                    "url": "/admin/melodi_media/#/all",
+                    "required_permission": perm_read,
+                },
+                {
+                    "id": "melodi_media_images",
+                    "label": "Images",
+                    "icon": "name=image&fill=white",
+                    "url": "/admin/melodi_media/#/image",
+                    "required_permission": perm_read,
+                },
+                {
+                    "id": "melodi_media_documents",
+                    "label": "Documents",
+                    "icon": "name=description&fill=white",
+                    "url": "/admin/melodi_media/#/document",
+                    "required_permission": perm_read,
+                },
+            ],
         )
 
-    async def action_get_media_info(self, payload: dict | str):
-        media_id = payload.get("media_id") if isinstance(payload, dict) else payload
-        if not media_id:
-            return None
-        return await self.media_service.get_media_by_id(media_id)
-
-    async def action_get_media_url(self, payload: dict | str):
-        media_id = payload.get("media_id") if isinstance(payload, dict) else payload
-        if not media_id:
-            return None
-        return await MediaResolver.get_url(self.app, media_id)
-
-    async def action_resolve_media_batch(self, payload: dict):
-        entities = payload.get("entities", [])
-        fields = payload.get("fields", {})
-        return await MediaResolver.resolve(self.app, entities, fields)
-
-    async def action_upload_media(self, payload: dict):
-        file_obj = payload.get("file")
-        if file_obj is None:
-            return None
-        return await self.media_service.upload_media(
-            file=file_obj,
-            title=payload.get("title"),
-            alt_text=payload.get("alt_text"),
-            caption=payload.get("caption"),
-            description=payload.get("description"),
-            module_name=payload.get("module_name"),
-            entity_type=payload.get("entity_type"),
-            entity_id=payload.get("entity_id"),
-            user_id=payload.get("user_id"),
-            storage_backend=payload.get("storage_backend"),
+    async def _integrate_with_base(self) -> None:
+        await self.register_virtual_fk(
+            target_module="base",
+            hook_name="user.before_delete",
+            source_table=MediaTables.MEDIA,
+            source_column="uploaded_by",
+            target_table="ml_base_users",
+            target_column="id",
+            on_delete="SET_NULL",
+            description="Détache uploaded_by d'un média lorsqu'un utilisateur est supprimé.",
         )
 
-    async def action_delete_media(self, payload: dict | str):
-        media_id = payload.get("media_id") if isinstance(payload, dict) else payload
+    async def load(self) -> None:
+        self.permissions = self._get_permissions()
+        self.media_service = MediaService(self)
+
+        if getattr(getattr(self.app, "server", None), "app", None) and self.app.server.app.debug:
+            await self.run_dev_migrations()
+
+        self._register_actions()
+        self._register_routes()
+        self._register_navigation()
+        await self.integration_with_module("base", self._integrate_with_base)
+
+    # ─── Handlers d'Actions Inter-Modules ──────────────────────────────────────
+
+    async def action_list_media(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload or {}
+        assert self.media_service is not None
+        return await self.media_service.list_media(
+            search=p.get("search"),
+            media_type=p.get("media_type"),
+            folder=p.get("folder"),
+            source_module=p.get("source_module"),
+            ids=p.get("ids"),
+            limit=p.get("limit"),
+            offset=p.get("offset"),
+        )
+
+    async def action_get_media_info(self, payload: dict[str, Any] | str | None = None) -> dict[str, Any] | None:
+        media_id = payload.get("media_id") or payload.get("id") if isinstance(payload, dict) else payload
         if not media_id:
-            return False
-        return await self.media_service.delete_media(media_id)
+            return None
+        assert self.media_service is not None
+        try:
+            return await self.media_service.get_media(str(media_id))
+        except Exception:
+            return None
+
+    async def action_get_media_url(self, payload: dict[str, Any] | str | None = None) -> str | None:
+        info = await self.action_get_media_info(payload)
+        return info.get("public_url") if info else None
+
+    async def action_upload_media(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.media_service is not None
+        return await self.media_service.upload_bytes(
+            filename=str(p.get("filename") or "file.bin"),
+            content=p.get("content") or b"",
+            mime_type=p.get("mime_type"),
+            folder=str(p.get("folder") or "general"),
+            title=p.get("title"),
+            alt_text=p.get("alt_text"),
+            tags=p.get("tags"),
+            uploaded_by=p.get("uploaded_by"),
+            is_public=bool(p.get("is_public", True)),
+            source_module=p.get("source_module"),
+            source_entity_type=p.get("source_entity_type"),
+            source_entity_id=p.get("source_entity_id"),
+            source_reference=p.get("source_reference"),
+            source_url=p.get("source_url"),
+            metadata=p.get("metadata"),
+        )
+
+    async def action_delete_media(self, payload: dict[str, Any] | str) -> dict[str, Any]:
+        media_id = payload.get("media_id") or payload.get("id") if isinstance(payload, dict) else payload
+        assert self.media_service is not None
+        return await self.media_service.delete_media(str(media_id or ""))
+
+    async def action_resolve_batch(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload or {}
+        assert self.media_service is not None
+        return await self.media_service.resolve_batch(p.get("media_ids") or [])
 
 
 module = MelodiMediaModule()

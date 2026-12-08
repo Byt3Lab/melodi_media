@@ -1,327 +1,286 @@
+"""
+modules/melodi_media/services/media_service.py
+==============================================
+Service métier asynchrone de la médiathèque MELODI.
+- I/O disque non bloquantes (`asyncio.to_thread`).
+- Protection anti-path-traversal stricte (`os.path.realpath`).
+- Suppression atomique avec Filter Hook `media.before_delete` avant effacement physique.
+- Résolution batch anti-N+1 (`resolve_batch` & `resolve_entities`).
+"""
 from __future__ import annotations
 
-import uuid
-import math
+import asyncio
+import hashlib
+import json
 import mimetypes
-from datetime import datetime
-from typing import List, Union, Dict, Any, Optional
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any
 
-from core.service import Service
-from core.file_management.storage import Storage
-from core.orm import select, func
-from modules.melodi_media.models.media_model import MediaModel
+from modules.melodi_media.config import MediaConfig
+from modules.melodi_media.repositories.media_repository import MediaRepository
 
 
-class MediaService(Service):
-    def __init__(self, module_or_app=None):
-        if hasattr(module_or_app, "app") and module_or_app.app:
-            self.module = module_or_app
-            self.app = module_or_app.app
+class MediaError(Exception):
+    status_code = 400
+    code = "MEDIA_ERROR"
+
+    def __init__(self, message: str, *, code: str | None = None, status_code: int | None = None, details: dict | None = None):
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+        if status_code:
+            self.status_code = status_code
+        self.details = details or {}
+
+
+class MediaValidationError(MediaError):
+    status_code = 400
+    code = "VALIDATION_FAILED"
+
+
+class MediaNotFoundError(MediaError):
+    status_code = 404
+    code = "NOT_FOUND"
+
+
+class MediaVetoError(MediaError):
+    status_code = 409
+    code = "DELETE_RESTRICTED"
+
+
+def _detect_media_type(mime_type: str) -> str:
+    m = (mime_type or "").lower()
+    if m.startswith("image/"):
+        return "image"
+    if m.startswith("video/"):
+        return "video"
+    if m.startswith("audio/"):
+        return "audio"
+    if m in (
+        "application/pdf",
+        "text/plain",
+        "text/csv",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ):
+        return "document"
+    return "other"
+
+
+def _sanitize_segment(value: str, fallback: str = "general") -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (value or "").strip()).strip("_")
+    return cleaned[:64] or fallback
+
+
+def _write_bytes_sync(path: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def _remove_file_sync(path: str) -> None:
+    if os.path.isfile(path):
+        os.remove(path)
+
+
+class MediaService:
+    def __init__(self, module: Any, *, storage_root: str | None = None) -> None:
+        self.module = module
+        self.repo = MediaRepository(module)
+        self.storage_root = os.path.realpath(storage_root or MediaConfig.STORAGE_ROOT)
+
+    def resolve_safe_disk_path(self, relative_path: str) -> str:
+        """Garantit que le chemin résolu reste strictement confiné dans `storage_root`."""
+        clean_rel = (relative_path or "").lstrip("/\\")
+        full = os.path.realpath(os.path.join(self.storage_root, clean_rel))
+        if not (full == self.storage_root or full.startswith(self.storage_root + os.sep)):
+            raise MediaValidationError("Chemin de fichier non autorisé (path traversal détecté).")
+        return full
+
+    async def _emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
+        try:
+            await self.module.notify_event_listener(event_name, payload)
+        except Exception:
+            pass
+        event_bus = getattr(getattr(self.module, "app", None), "event_bus", None)
+        if event_bus and hasattr(event_bus, "publish"):
+            try:
+                await event_bus.publish(self.module.dirname, event_name, payload)
+            except Exception:
+                pass
+
+    async def _run_before_delete(self, entity: Any, media_id: str, session: Any) -> None:
+        payload = {
+            "entity": entity,
+            "entity_id": media_id,
+            "session": session,
+            "allowed": True,
+            "reason": None,
+        }
+        result = await self.module.execute_filter("media.before_delete", payload)
+        if isinstance(result, dict) and result.get("allowed", True) is False:
+            raise MediaVetoError(
+                result.get("reason")
+                or "Suppression refusée : ce média est référencé par un autre module."
+            )
+
+    async def get_stats(self) -> dict[str, int]:
+        return await self.repo.get_stats()
+
+    async def list_media(self, **kwargs: Any) -> dict[str, Any]:
+        items, total = await self.repo.list_media(**kwargs)
+        return {"items": [m.to_dict() for m in items], "total": total}
+
+    async def get_media(self, media_id: str) -> dict[str, Any]:
+        mid = str(media_id or "").strip()
+        if not mid:
+            raise MediaValidationError("media_id requis.")
+        obj = await self.repo.get_media(mid)
+        if not obj:
+            raise MediaNotFoundError(f"Média introuvable : {mid}")
+        return obj.to_dict()
+
+    async def upload_bytes(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        mime_type: str | None = None,
+        folder: str = "general",
+        title: str | None = None,
+        alt_text: str | None = None,
+        tags: list[str] | str | None = None,
+        uploaded_by: str | None = None,
+        is_public: bool = True,
+        source_module: str | None = None,
+        source_entity_type: str | None = None,
+        source_entity_id: str | None = None,
+        source_reference: str | None = None,
+        source_url: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        orig_name = os.path.basename(str(filename or "").strip())
+        if not orig_name:
+            raise MediaValidationError("Nom de fichier requis.")
+        if content is None or len(content) == 0:
+            raise MediaValidationError("Le fichier est vide.")
+        if len(content) > MediaConfig.MAX_FILE_SIZE_BYTES:
+            raise MediaValidationError(f"Fichier trop volumineux (max {MediaConfig.MAX_FILE_SIZE_BYTES // (1024 * 1024)} Mo).")
+
+        guessed_mime, _ = mimetypes.guess_type(orig_name)
+        final_mime = (mime_type or guessed_mime or "application/octet-stream").strip()
+        media_type = _detect_media_type(final_mime)
+        sha256 = hashlib.sha256(content).hexdigest()
+
+        media_id = f"med_{uuid.uuid4().hex[:12]}"
+        _, ext = os.path.splitext(orig_name)
+        safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext.lower())[:12]
+        safe_folder = _sanitize_segment(folder, "general")
+        ym = datetime.now(timezone.utc).strftime("%Y/%m")
+        stored_filename = f"{media_id}{safe_ext}"
+        relative_path = f"{safe_folder}/{ym}/{stored_filename}"
+        disk_path = self.resolve_safe_disk_path(relative_path)
+
+        await asyncio.to_thread(_write_bytes_sync, disk_path, content)
+
+        if isinstance(tags, str):
+            tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+        elif isinstance(tags, list):
+            tag_list = [str(t).strip() for t in tags if str(t).strip()]
         else:
-            self.app = module_or_app
-            if hasattr(module_or_app, "module_manager"):
-                self.module = module_or_app.module_manager.get_module("melodi_media")
-            else:
-                self.module = getattr(module_or_app, "media_module", None)
-        self.storage = Storage(self.app)
+            tag_list = []
 
-    def _determine_media_type(self, mime_type: str, filename: str) -> str:
-        mime = (mime_type or "").lower()
-        ext = filename.split(".")[-1].lower() if "." in filename else ""
-
-        if mime.startswith("image/"):
-            return "image"
-        if mime.startswith("video/"):
-            return "video"
-        if mime.startswith("audio/"):
-            return "audio"
-        if mime in ["application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                    "text/plain", "text/csv"] or ext in ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv"]:
-            return "document"
-        if mime in ["application/zip", "application/x-tar", "application/x-gzip", "application/x-7z-compressed", "application/x-rar-compressed"] or ext in ["zip", "tar", "gz", "7z", "rar"]:
-            return "archive"
-
-        return "other"
-
-    def get_public_url(self, filename: str, path_dir: str = "", storage_backend: Optional[str] = None) -> str:
-        """Résout l'URL publique directe d'un fichier via Storage sur le backend ciblé."""
-        return self.storage.get_public_url(filename, path_dir, backend=storage_backend)
-
-    def format_media_dict(self, media: MediaModel) -> Dict[str, Any]:
-        """Convertit un modèle MediaModel en dictionnaire enrichi d'URL publique."""
-        if not media:
-            return None
-
-        url = self.get_public_url(media.filename, media.path_dir, media.storage_backend)
-        
-        # Générer des URLs de miniatures si des variantes existent
-        variants_data = {}
-        if media.variants and isinstance(media.variants, dict):
-            for var_key, var_val in media.variants.items():
-                if isinstance(var_val, dict) and "filename" in var_val:
-                    var_path = var_val.get("path_dir", media.path_dir)
-                    variants_data[var_key] = self.get_public_url(var_val["filename"], var_path, media.storage_backend)
-
-        thumbnail_url = variants_data.get("thumbnail") or (url if media.media_type == "image" else None)
-
-        return {
-            "id": media.media_id,
-            "media_id": media.media_id,
-            "filename": media.filename,
-            "original_name": media.original_name,
-            "path_dir": media.path_dir,
-            "file_size": media.file_size,
-            "mime_type": media.mime_type,
-            "media_type": media.media_type,
-            "width": media.width,
-            "height": media.height,
-            "title": media.title or media.original_name or media.filename,
-            "alt_text": media.alt_text or "",
-            "caption": media.caption or "",
-            "description": media.description or "",
-            "variants": media.variants,
-            "url": url,
-            "thumbnail_url": thumbnail_url,
-            "module_name": media.module_name,
-            "entity_type": media.entity_type,
-            "entity_id": media.entity_id,
-            "storage_backend": media.storage_backend,
-            "created_at": media.created_at.isoformat() if media.created_at else None,
-            "updated_at": media.updated_at.isoformat() if media.updated_at else None,
-            "created_by_user_id": media.created_by_user_id
+        public_url = f"{MediaConfig.PUBLIC_URL_PREFIX}/{relative_path}"
+        data = {
+            "id": media_id,
+            "filename": stored_filename,
+            "original_filename": orig_name,
+            "mime_type": final_mime,
+            "media_type": media_type,
+            "size_bytes": len(content),
+            "storage_backend": "local",
+            "relative_path": relative_path,
+            "public_url": public_url,
+            "sha256": sha256,
+            "folder": safe_folder,
+            "title": (title or orig_name).strip(),
+            "alt_text": str(alt_text or "").strip() or None,
+            "tags_json": json.dumps(list(dict.fromkeys(tag_list)), ensure_ascii=False),
+            "uploaded_by": str(uploaded_by).strip() if uploaded_by else None,
+            "is_public": bool(is_public),
+            "is_active": True,
+            "source_module": str(source_module or MediaConfig.DEFAULT_SOURCE_MODULE).strip(),
+            "source_entity_type": str(source_entity_type or "").strip() or None,
+            "source_entity_id": str(source_entity_id or "").strip() or None,
+            "source_reference": str(source_reference or "").strip() or None,
+            "source_url": str(source_url or "").strip() or None,
+            "metadata_json": json.dumps(metadata, ensure_ascii=False) if isinstance(metadata, (dict, list)) else None,
         }
 
-    async def upload_media(
-        self,
-        file,
-        title: str = None,
-        alt_text: str = None,
-        caption: str = None,
-        description: str = None,
-        module_name: str = None,
-        entity_type: str = None,
-        entity_id: str = None,
-        user_id: str = None,
-        storage_backend: str = None
-    ) -> Dict[str, Any]:
-        """
-        Téléverse un fichier via Storage et enregistre le MediaModel en base de données.
-        Supporte la sélection explicite d'un mode de stockage actif ou bascule sur le mode par défaut.
-        """
-        from base.services.storage_service_registry import StorageServiceRegistry
-        from base.repositories.setting_repository import SettingRepository
-        registry = StorageServiceRegistry.get_instance(self.app)
-        base_mod = self.app.module_manager.get_module("base") if hasattr(self.app, "module_manager") else self.module
-        repo = SettingRepository(base_mod or self.app)
-        active_ids = await registry.get_active_service_ids(repo)
+        created = await self.repo.create_media(data)
+        result = created.to_dict()
+        await self._emit_event("media.uploaded", result)
+        return result
 
-        target_backend = registry.normalize_id(storage_backend) if storage_backend else None
-        if not target_backend or target_backend not in active_ids:
-            target_backend = await registry.get_default_service_id(repo)
+    async def update_metadata(self, media_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        mid = str(media_id or "").strip()
+        if not mid:
+            raise MediaValidationError("media_id requis.")
+        updates: dict[str, Any] = {}
+        if "title" in payload:
+            updates["title"] = str(payload["title"] or "").strip() or None
+        if "alt_text" in payload:
+            updates["alt_text"] = str(payload["alt_text"] or "").strip() or None
+        if "folder" in payload:
+            updates["folder"] = _sanitize_segment(str(payload["folder"]), "general")
+        if "is_public" in payload:
+            updates["is_public"] = bool(payload["is_public"])
+        if "tags" in payload:
+            raw = payload["tags"]
+            tag_list = [t.strip() for t in raw.split(",") if t.strip()] if isinstance(raw, str) else list(raw or [])
+            updates["tags_json"] = json.dumps(tag_list, ensure_ascii=False)
 
-        media_id = uuid.uuid4().hex
-        orig_filename = getattr(file, "filename", None) or getattr(file, "name", "file")
-        ext = f".{orig_filename.split('.')[-1]}" if "." in orig_filename else ""
-        
-        path_dir = f"media/{datetime.now():%Y/%m}"
-        custom_name = f"{media_id}{ext}"
+        updated = await self.repo.update_media(mid, updates)
+        if not updated:
+            raise MediaNotFoundError(f"Média introuvable : {mid}")
+        result = updated.to_dict()
+        await self._emit_event("media.updated", result)
+        return result
 
-        # Sauvegarde physique via la façade Storage avec backend ciblé
-        storage_file = await self.storage.save(
-            file,
-            path_dir=path_dir,
-            access_rights="rw",
-            visibility="public",
-            custom_filename=custom_name,
-            backend=target_backend
-        )
+    async def delete_media(self, media_id: str) -> dict[str, Any]:
+        mid = str(media_id or "").strip()
+        if not mid:
+            raise MediaValidationError("media_id requis.")
 
-        media_type = self._determine_media_type(storage_file.mime_type, orig_filename)
+        rel_path = None
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                entity = await self.repo.get_media(mid, session=session)
+                if not entity:
+                    raise MediaNotFoundError(f"Média introuvable : {mid}")
+                rel_path = entity.relative_path
+                await self._run_before_delete(entity, mid, session)
+                await self.repo.delete_media(mid, session=session)
 
-        async with self.app.db.get_session() as session:
-            media_record = MediaModel(
-                media_id=media_id,
-                filename=storage_file.filename,
-                original_name=orig_filename,
-                path_dir=storage_file.path_dir,
-                file_size=storage_file.file_size,
-                mime_type=storage_file.mime_type,
-                media_type=media_type,
-                width=storage_file.width,
-                height=storage_file.height,
-                title=title or orig_filename,
-                alt_text=alt_text or "",
-                caption=caption or "",
-                description=description or "",
-                variants=None,
-                module_name=module_name,
-                entity_type=entity_type,
-                entity_id=entity_id,
-                storage_backend=storage_file.storage_backend or target_backend,
-                created_at=datetime.now(),
-                updated_at=datetime.now(),
-                created_by_user_id=user_id
-            )
-            session.add(media_record)
-            await session.commit()
-            await session.refresh(media_record)
-
-        return self.format_media_dict(media_record)
-
-    async def get_media_by_id(self, media_id: str) -> Optional[Dict[str, Any]]:
-        """Récupère un média par son identifiant media_id avec URL résolue."""
-        if not media_id:
-            return None
-
-        async with self.app.db.get_session() as session:
-            stmt = select(MediaModel).where(MediaModel.media_id == media_id)
-            res = await session.execute(stmt)
-            media = res.scalar_one_or_none()
-            return self.format_media_dict(media) if media else None
-
-    async def get_url(self, media_id: str) -> Optional[str]:
-        """Récupère l'URL publique associée à un media_id."""
-        if not media_id:
-            return None
-        media_dict = await self.get_media_by_id(media_id)
-        return media_dict.get("url") if media_dict else None
-
-    async def list_media(
-        self,
-        page: int = 1,
-        per_page: int = 20,
-        search: str = None,
-        media_type: str = None,
-        storage_backend: str = None,
-        module_name: str = None,
-        entity_type: str = None,
-        entity_id: str = None,
-        sort: str = "created_desc"
-    ) -> Dict[str, Any]:
-        """
-        Recherche et liste les médias avec filtres et pagination.
-        """
-        page = max(1, page)
-        per_page = max(1, min(100, per_page))
-        offset = (page - 1) * per_page
-
-        async with self.app.db.get_session() as session:
-            stmt = select(MediaModel)
-
-            # Filtres
-            if search:
-                term = f"%{search.strip()}%"
-                stmt = stmt.where(
-                    (MediaModel.title.ilike(term)) |
-                    (MediaModel.original_name.ilike(term)) |
-                    (MediaModel.filename.ilike(term)) |
-                    (MediaModel.description.ilike(term))
-                )
-
-            if media_type and media_type != "all":
-                stmt = stmt.where(MediaModel.media_type == media_type)
-
-            if storage_backend and storage_backend != "all":
-                from base.services.storage_service_registry import StorageServiceRegistry
-                norm_sb = StorageServiceRegistry.normalize_id(storage_backend)
-                stmt = stmt.where(MediaModel.storage_backend == norm_sb)
-
-            if module_name:
-                stmt = stmt.where(MediaModel.module_name == module_name)
-
-            if entity_type:
-                stmt = stmt.where(MediaModel.entity_type == entity_type)
-
-            if entity_id:
-                stmt = stmt.where(MediaModel.entity_id == entity_id)
-
-            # Compter le total
-            count_stmt = select(func.count()).select_from(stmt.subquery())
-            total_res = await session.execute(count_stmt)
-            total_items = total_res.scalar() or 0
-
-            # Tri
-            if sort == "created_asc":
-                stmt = stmt.order_by(MediaModel.created_at.asc())
-            elif sort == "name_asc":
-                stmt = stmt.order_by(MediaModel.title.asc())
-            elif sort == "name_desc":
-                stmt = stmt.order_by(MediaModel.title.desc())
-            elif sort == "size_desc":
-                stmt = stmt.order_by(MediaModel.file_size.desc())
-            else:
-                stmt = stmt.order_by(MediaModel.created_at.desc())
-
-            stmt = stmt.limit(per_page).offset(offset)
-            res = await session.execute(stmt)
-            items = list(res.scalars().all())
-
-            formatted_items = [self.format_media_dict(item) for item in items]
-            total_pages = math.ceil(total_items / per_page) if total_items > 0 else 1
-
-            return {
-                "items": formatted_items,
-                "total": total_items,
-                "page": page,
-                "per_page": per_page,
-                "total_pages": total_pages
-            }
-
-    async def update_media_metadata(self, media_id: str, data: dict) -> Optional[Dict[str, Any]]:
-        """Mets à jour les métadonnées d'un média."""
-        async with self.app.db.get_session() as session:
-            stmt = select(MediaModel).where(MediaModel.media_id == media_id)
-            res = await session.execute(stmt)
-            media = res.scalar_one_or_none()
-            if not media:
-                return None
-
-            allowed_fields = ["title", "alt_text", "caption", "description", "module_name", "entity_type", "entity_id", "variants"]
-            for field in allowed_fields:
-                if field in data:
-                    setattr(media, field, data[field])
-
-            media.updated_at = datetime.now()
-            await session.commit()
-            await session.refresh(media)
-            return self.format_media_dict(media)
-
-    async def delete_media(self, media_id: str) -> bool:
-        """Supprime le modèle en BDD et le fichier physique du stockage."""
-        async with self.app.db.get_session() as session:
-            stmt = select(MediaModel).where(MediaModel.media_id == media_id)
-            res = await session.execute(stmt)
-            media = res.scalar_one_or_none()
-            if not media:
-                return False
-
-            # Suppression physique
+        # Suppression physique uniquement APRÈS commit SQL réussi
+        if rel_path:
             try:
-                self.storage.delete(media.filename, media.path_dir, backend=media.storage_backend)
-            except Exception as e:
-                print(f"Warning: Exception while deleting physical storage file for media {media_id}: {e}")
+                disk_path = self.resolve_safe_disk_path(rel_path)
+                await asyncio.to_thread(_remove_file_sync, disk_path)
+            except Exception:
+                pass
 
-            # Suppression BDD
-            await session.delete(media)
-            await session.commit()
-            return True
+        await self._emit_event("media.deleted", {"id": mid})
+        return {"id": mid, "deleted": True}
 
-    async def attach(self, media_id: str, module_name: str, entity_type: str, entity_id: str) -> bool:
-        """Attache un média à une entité métier spécifique."""
-        res = await self.update_media_metadata(media_id, {
-            "module_name": module_name,
-            "entity_type": entity_type,
-            "entity_id": entity_id
-        })
-        return bool(res)
-
-    async def detach(self, media_id: str) -> bool:
-        """Détache un média d'une entité métier."""
-        res = await self.update_media_metadata(media_id, {
-            "module_name": None,
-            "entity_type": None,
-            "entity_id": None
-        })
-        return bool(res)
+    async def resolve_batch(self, media_ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not media_ids:
+            return {}
+        rows, _ = await self.repo.list_media(ids=media_ids, limit=len(media_ids) + 10)
+        return {m.id: m.to_dict() for m in rows}

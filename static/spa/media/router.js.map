@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["router.ts"],
+  "sourcesContent": ["// @ts-nocheck\nimport { MelodiRouter } from '/static/base/melodiJS/index.js';\n\nconst EmptyView = { template: '<div></div>' };\n\nexport const router = new MelodiRouter({\n  mode: 'hash',\n  routes: [\n    { path: '/', name: 'media-root', component: EmptyView },\n    { path: '/all', name: 'media-all', component: EmptyView },\n    { path: '/image', name: 'media-image', component: EmptyView },\n    { path: '/document', name: 'media-document', component: EmptyView },\n    { path: '/other', name: 'media-other', component: EmptyView },\n    { path: '*', name: 'media-fallback', component: EmptyView },\n  ],\n});\n"],
+  "mappings": "AACA,OAAS,gBAAAA,MAAoB,iCAE7B,MAAMC,EAAY,CAAE,SAAU,aAAc,EAE/BC,EAAS,IAAIF,EAAa,CACrC,KAAM,OACN,OAAQ,CACN,CAAE,KAAM,IAAK,KAAM,aAAc,UAAWC,CAAU,EACtD,CAAE,KAAM,OAAQ,KAAM,YAAa,UAAWA,CAAU,EACxD,CAAE,KAAM,SAAU,KAAM,cAAe,UAAWA,CAAU,EAC5D,CAAE,KAAM,YAAa,KAAM,iBAAkB,UAAWA,CAAU,EAClE,CAAE,KAAM,SAAU,KAAM,cAAe,UAAWA,CAAU,EAC5D,CAAE,KAAM,IAAK,KAAM,iBAAkB,UAAWA,CAAU,CAC5D,CACF,CAAC",
+  "names": ["MelodiRouter", "EmptyView", "router"]
+}

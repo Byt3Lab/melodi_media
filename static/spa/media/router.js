@@ -1,0 +1,2 @@
+import{MelodiRouter as o}from"/static/base/melodiJS/index.js";const e={template:"<div></div>"},t=new o({mode:"hash",routes:[{path:"/",name:"media-root",component:e},{path:"/all",name:"media-all",component:e},{path:"/image",name:"media-image",component:e},{path:"/document",name:"media-document",component:e},{path:"/other",name:"media-other",component:e},{path:"*",name:"media-fallback",component:e}]});export{t as router};
+//# sourceMappingURL=router.js.map

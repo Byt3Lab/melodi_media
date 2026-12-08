@@ -1,10 +1,10 @@
 {
   "name": "melodi_media",
-  "title": "MELODI Médiathèque Numérique",
-  "version": "1.0.0",
-  "description": "Médiathèque centrale, stockage et gestion unifiée des fichiers, images, documents et assets multimédia.",
+  "title": "MELODI Médiathèque",
+  "version": "2.0.0",
+  "description": "Médiathèque unifiée autonome (upload asynchrone, stockage sécurisé, résolution anti-N+1, VirtualFKs et traçabilité d'origine).",
   "author": "BYT3LAB",
-  "category": "system",
+  "category": "infrastructure",
   "icon": "perm_media",
   "depends": [
     "base"

@@ -1,4 +1,15 @@
-from .media_service import MediaService
-from .media_resolver import MediaResolver
+from .media_service import (
+    MediaError,
+    MediaNotFoundError,
+    MediaService,
+    MediaValidationError,
+    MediaVetoError,
+)
 
-__all__ = ["MediaService", "MediaResolver"]
+__all__ = [
+    "MediaService",
+    "MediaError",
+    "MediaValidationError",
+    "MediaNotFoundError",
+    "MediaVetoError",
+]
