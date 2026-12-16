@@ -54,7 +54,8 @@ class MelodiMediaModule(ApplicationModule):
 
         self.admin_router.add_route("", MediaWebController.index, methods=["GET"])
         self.admin_router.add_route("/", MediaWebController.index, methods=["GET"])
-        self.public_router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
+        if getattr(self, "router", None):
+            self.router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
         if getattr(self.app, "public_router", None):
             self.app.public_router.add_route("/media/<path:relative_path>", MediaWebController.serve_media, methods=["GET"])
 
