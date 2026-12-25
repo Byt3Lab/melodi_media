@@ -228,6 +228,117 @@ class MediaService:
         await self._emit_event("media.uploaded", result)
         return result
 
+    async def register_from_storage_upload(
+        self,
+        *,
+        filename: str,
+        path_dir: str = "",
+        file_size: int = 0,
+        mime_type: str | None = None,
+        storage_backend: str = "local",
+        sha256: str | None = None,
+        original_filename: str | None = None,
+        folder: str = "general",
+        title: str | None = None,
+        alt_text: str | None = None,
+        tags: list[str] | str | None = None,
+        uploaded_by: str | None = None,
+        is_public: bool = False,
+        source_module: str | None = None,
+        source_entity_type: str | None = None,
+        source_entity_id: str | None = None,
+        source_reference: str | None = None,
+        source_url: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Enregistre dans la médiathèque un fichier déjà transféré via `app.storage`
+        (upload chunked / presigned) sans relire son contenu en RAM.
+        """
+        from urllib.parse import urlencode
+
+        clean_name = os.path.basename(str(filename or "").strip())
+        if not clean_name:
+            raise MediaValidationError("Nom de fichier requis.")
+
+        orig_name = os.path.basename(str(original_filename or clean_name).strip()) or clean_name
+        guessed_mime, _ = mimetypes.guess_type(orig_name)
+        final_mime = (mime_type or guessed_mime or "application/octet-stream").strip()
+        media_type = _detect_media_type(final_mime)
+        safe_folder = _sanitize_segment(folder or path_dir or "general", "general")
+        clean_path_dir = str(path_dir or "").strip().strip("/")
+        relative_path = f"{clean_path_dir}/{clean_name}" if clean_path_dir else clean_name
+        backend_name = str(storage_backend or "local").strip().lower()
+
+        # Idempotence : si ce fichier est déjà catalogué pour ce backend + chemin, mettre à jour et retourner la fiche existante
+        existing_map = await self.repo.get_by_backend_and_paths(backend_name, [relative_path])
+        if relative_path in existing_map:
+            existing = existing_map[relative_path]
+            updates: dict[str, Any] = {}
+            new_size = max(0, int(file_size or 0))
+            if new_size > 0 and existing.size_bytes != new_size:
+                updates["size_bytes"] = new_size
+            if sha256 and existing.sha256 != str(sha256).strip():
+                updates["sha256"] = str(sha256).strip()
+            if not existing.is_active:
+                updates["is_active"] = True
+            if updates:
+                updated = await self.repo.update_media(existing.id, updates)
+                if updated:
+                    return updated.to_dict()
+            return existing.to_dict()
+
+        if isinstance(tags, str):
+            tag_list = [t.strip() for t in tags.split(",") if t.strip()]
+        elif isinstance(tags, list):
+            tag_list = [str(t).strip() for t in tags if str(t).strip()]
+        else:
+            tag_list = []
+
+        media_id = f"med_{uuid.uuid4().hex[:12]}"
+        dl_query = urlencode({
+            "filename": clean_name,
+            "path_dir": clean_path_dir,
+            "backend": backend_name,
+        })
+        public_url = f"/api/base/storage/files/download?{dl_query}"
+
+        meta_payload = dict(metadata) if isinstance(metadata, dict) else {}
+        meta_payload.setdefault("storage_path_dir", clean_path_dir)
+        meta_payload.setdefault("storage_filename", clean_name)
+        meta_payload.setdefault("managed_by_core_storage", True)
+
+        data = {
+            "id": media_id,
+            "filename": clean_name,
+            "original_filename": orig_name,
+            "mime_type": final_mime,
+            "media_type": media_type,
+            "size_bytes": max(0, int(file_size or 0)),
+            "storage_backend": backend_name,
+            "relative_path": relative_path,
+            "public_url": public_url,
+            "sha256": str(sha256 or "").strip() or None,
+            "folder": safe_folder,
+            "title": (title or orig_name).strip(),
+            "alt_text": str(alt_text or "").strip() or None,
+            "tags_json": json.dumps(list(dict.fromkeys(tag_list)), ensure_ascii=False),
+            "uploaded_by": str(uploaded_by).strip() if uploaded_by else None,
+            "is_public": bool(is_public),
+            "is_active": True,
+            "source_module": str(source_module or MediaConfig.DEFAULT_SOURCE_MODULE).strip(),
+            "source_entity_type": str(source_entity_type or "").strip() or None,
+            "source_entity_id": str(source_entity_id or "").strip() or None,
+            "source_reference": str(source_reference or "").strip() or None,
+            "source_url": str(source_url or "").strip() or None,
+            "metadata_json": json.dumps(meta_payload, ensure_ascii=False),
+        }
+
+        created = await self.repo.create_media(data)
+        result = created.to_dict()
+        await self._emit_event("media.uploaded", result)
+        return result
+
     async def update_metadata(self, media_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         mid = str(media_id or "").strip()
         if not mid:
@@ -259,17 +370,42 @@ class MediaService:
             raise MediaValidationError("media_id requis.")
 
         rel_path = None
+        backend_name = "local"
+        managed_by_core = False
+        storage_filename = None
+        storage_path_dir = ""
+
         async with self.module.app.db.get_session() as session:
             async with session.begin():
                 entity = await self.repo.get_media(mid, session=session)
                 if not entity:
                     raise MediaNotFoundError(f"Média introuvable : {mid}")
                 rel_path = entity.relative_path
+                backend_name = (entity.storage_backend or "local").strip().lower()
+                storage_filename = entity.filename
+                try:
+                    meta_obj = json.loads(entity.metadata_json or "{}") if entity.metadata_json else {}
+                except Exception:
+                    meta_obj = {}
+                if isinstance(meta_obj, dict):
+                    managed_by_core = bool(meta_obj.get("managed_by_core_storage")) or backend_name != "local"
+                    storage_filename = meta_obj.get("storage_filename") or entity.filename
+                    storage_path_dir = str(meta_obj.get("storage_path_dir") or "")
                 await self._run_before_delete(entity, mid, session)
                 await self.repo.delete_media(mid, session=session)
 
         # Suppression physique uniquement APRÈS commit SQL réussi
-        if rel_path:
+        if managed_by_core and getattr(self.module, "app", None) and getattr(self.module.app, "storage", None):
+            try:
+                await asyncio.to_thread(
+                    self.module.app.storage.delete,
+                    storage_filename,
+                    storage_path_dir,
+                    backend_name,
+                )
+            except Exception:
+                pass
+        elif rel_path:
             try:
                 disk_path = self.resolve_safe_disk_path(rel_path)
                 await asyncio.to_thread(_remove_file_sync, disk_path)
@@ -278,6 +414,337 @@ class MediaService:
 
         await self._emit_event("media.deleted", {"id": mid})
         return {"id": mid, "deleted": True}
+
+    async def list_storage_providers(self) -> dict[str, Any]:
+        """Retourne les fournisseurs de stockage actifs (StorageServiceRegistry) et leurs capacités."""
+        app = getattr(self.module, "app", None)
+        if not app:
+            return {"providers": [], "default_id": "local"}
+        try:
+            from base.services.storage_service_registry import StorageServiceRegistry
+            from base.repositories.setting_repository import SettingRepository
+
+            base_mod = app.module_manager.modules.get("base") if hasattr(app, "module_manager") else None
+            repo = SettingRepository(base_mod) if base_mod else None
+            registry = StorageServiceRegistry.get_instance(app)
+            active = await registry.list_active_services(repo)
+            default_id = await registry.get_default_service_id(repo)
+
+            providers_out = []
+            for svc in active:
+                d = svc.to_dict()
+                if not d.get("capabilities") and getattr(app, "storage", None):
+                    try:
+                        d["capabilities"] = app.storage.get_capabilities(svc.id).to_dict()
+                    except Exception:
+                        d["capabilities"] = {}
+                providers_out.append(d)
+
+            return {"providers": providers_out, "default_id": default_id}
+        except Exception:
+            caps = app.storage.get_capabilities("local").to_dict() if getattr(app, "storage", None) else {}
+            return {
+                "providers": [{"id": "local", "name": "Stockage Local", "enabled": True, "is_default": True, "capabilities": caps}],
+                "default_id": "local",
+            }
+
+    async def browse_provider_objects(
+        self,
+        *,
+        backend: str | None = None,
+        prefix: str = "",
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """
+        Explore directement les fichiers présents sur un provider (Local, S3, MinIO, GCS...)
+        et indique lesquels sont déjà catalogués dans la Médiathèque.
+        """
+        app = getattr(self.module, "app", None)
+        if not app or not getattr(app, "storage", None):
+            raise MediaError("Service app.storage indisponible.", status_code=503)
+
+        target_backend = (backend or app.storage.get_default_backend_name() or "local").strip().lower()
+        caps = app.storage.get_capabilities(target_backend)
+        if not caps.supports_list_objects:
+            return {
+                "backend": target_backend,
+                "supports_list_objects": False,
+                "prefix": prefix or "",
+                "items": [],
+                "next_cursor": None,
+            }
+
+        try:
+            list_res = await app.storage.list_objects(
+                prefix=prefix or "",
+                cursor=cursor,
+                limit=max(1, min(int(limit or 50), 200)),
+                backend=target_backend,
+            )
+        except NotImplementedError:
+            return {
+                "backend": target_backend,
+                "supports_list_objects": False,
+                "prefix": prefix or "",
+                "items": [],
+                "next_cursor": None,
+            }
+
+        rel_paths = [obj.relative_path for obj in list_res.items if not obj.is_dir]
+        existing_map = await self.repo.get_by_backend_and_paths(target_backend, rel_paths)
+
+        enriched_items = []
+        for obj in list_res.items:
+            item_dict = obj.to_dict()
+            matched = existing_map.get(obj.relative_path)
+            item_dict["already_in_media"] = matched is not None
+            item_dict["media_id"] = matched.id if matched else None
+            enriched_items.append(item_dict)
+
+        return {
+            "backend": target_backend,
+            "supports_list_objects": True,
+            "prefix": list_res.prefix,
+            "items": enriched_items,
+            "next_cursor": list_res.next_cursor,
+        }
+
+    async def import_provider_object(
+        self,
+        *,
+        backend: str,
+        filename: str,
+        path_dir: str = "",
+        folder: str | None = None,
+        uploaded_by: str | None = None,
+        source_module: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Catalogue dans melodi_media un objet déjà présent sur un provider (bucket S3/MinIO ou disque local)
+        sans le re-uploader ni charger son contenu en RAM. Idempotent si déjà catalogué.
+        """
+        app = getattr(self.module, "app", None)
+        if not app or not getattr(app, "storage", None):
+            raise MediaError("Service app.storage indisponible.", status_code=503)
+
+        target_backend = (backend or app.storage.get_default_backend_name() or "local").strip().lower()
+        clean_name = os.path.basename(str(filename or "").strip())
+        if not clean_name:
+            raise MediaValidationError("filename requis.")
+        clean_dir = str(path_dir or "").strip().strip("/")
+        rel_path = f"{clean_dir}/{clean_name}" if clean_dir else clean_name
+
+        # Idempotence : si déjà catalogué, retourner l'entrée existante
+        existing_map = await self.repo.get_by_backend_and_paths(target_backend, [rel_path])
+        if rel_path in existing_map:
+            return existing_map[rel_path].to_dict()
+
+        try:
+            meta = await asyncio.to_thread(app.storage.get_metadata, clean_name, clean_dir, target_backend)
+        except FileNotFoundError as exc:
+            raise MediaNotFoundError(f"Objet '{rel_path}' introuvable sur le provider '{target_backend}'.") from exc
+        except Exception:
+            meta = {}
+
+        return await self.register_from_storage_upload(
+            filename=clean_name,
+            path_dir=clean_dir,
+            file_size=int((meta or {}).get("size") or 0),
+            mime_type=(meta or {}).get("mime_type") or None,
+            storage_backend=target_backend,
+            sha256=(meta or {}).get("sha256") or None,
+            original_filename=clean_name,
+            folder=folder or clean_dir or "imported",
+            uploaded_by=uploaded_by,
+            source_module=source_module or "melodi_media",
+            metadata={"imported_from_provider": True, "etag": (meta or {}).get("etag")},
+        )
+
+    async def handle_storage_file_saved(self, payload: dict[str, Any] | None) -> dict[str, Any] | None:
+        """
+        Gestionnaire automatique appelé sur les hooks `storage.file.saved` et `storage.upload.completed`.
+        Catalogue automatiquement dans `melodi_media` tout fichier enregistré dans `app.storage`
+        (de façon idempotente, en ignorant les fichiers techniques temporaires).
+        """
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("track_in_media") is False:
+            return None
+
+        file_info = payload.get("file") if isinstance(payload.get("file"), dict) else payload
+        filename = str(file_info.get("filename") or "").strip()
+        path_dir = str(file_info.get("path_dir") or "").strip().strip("/")
+        if not filename:
+            return None
+        if filename.startswith(".") or filename.endswith((".meta.json", ".tmp", ".assembling")):
+            return None
+        if path_dir.startswith(".uploads") or "/.uploads" in f"/{path_dir}":
+            return None
+
+        backend_name = str(
+            payload.get("backend")
+            or file_info.get("storage_backend")
+            or "local"
+        ).strip().lower()
+        meta_obj = file_info.get("metadata") if isinstance(file_info.get("metadata"), dict) else {}
+        visibility = str(payload.get("visibility") or meta_obj.get("visibility") or "private").strip().lower()
+        source_module = str(
+            payload.get("module_slug")
+            or payload.get("source_module")
+            or meta_obj.get("source_module")
+            or "core_storage"
+        ).strip()
+        user_id = payload.get("user_id") or meta_obj.get("owner_id")
+
+        try:
+            return await self.register_from_storage_upload(
+                filename=filename,
+                path_dir=path_dir,
+                file_size=int(file_info.get("file_size") or meta_obj.get("size") or 0),
+                mime_type=file_info.get("mime_type") or meta_obj.get("mime_type") or None,
+                storage_backend=backend_name,
+                sha256=meta_obj.get("sha256") or None,
+                original_filename=filename,
+                folder=path_dir.split("/")[0] if path_dir else "storage",
+                uploaded_by=str(user_id) if user_id else None,
+                is_public=(visibility == "public"),
+                source_module=source_module,
+                metadata={"auto_tracked": True, "etag": meta_obj.get("etag")},
+            )
+        except Exception:
+            return None
+
+    async def handle_storage_metadata_updated(self, payload: dict[str, Any] | None) -> bool:
+        """Synchronise dans `melodi_media` les métadonnées modifiées via `app.storage.aset_metadata()`."""
+        if not isinstance(payload, dict):
+            return False
+        filename = str(payload.get("filename") or "").strip()
+        raw_dir = payload.get("path_dir") or ""
+        path_dir = "/".join([str(p).strip("/") for p in raw_dir if p]) if isinstance(raw_dir, list) else str(raw_dir).strip("/")
+        if not filename:
+            return False
+        rel_path = f"{path_dir}/{filename}" if path_dir else filename
+        meta_obj = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        try:
+            async with self.get_session() as session:
+                existing = await self.repository.get_by_file_path(session, rel_path)
+                if not existing:
+                    return False
+                if "visibility" in meta_obj:
+                    existing.is_public = str(meta_obj["visibility"]).strip().lower() == "public"
+                if meta_obj.get("source_module"):
+                    existing.source_module = str(meta_obj["source_module"]).strip()
+                if meta_obj.get("owner_id") and not existing.uploaded_by:
+                    existing.uploaded_by = str(meta_obj["owner_id"]).strip()
+                await session.commit()
+                return True
+        except Exception:
+            return False
+
+    async def handle_storage_file_deleted(self, payload: dict[str, Any] | None) -> bool:
+        """Supprime de l'index `melodi_media` un fichier supprimé via `app.storage.adelete()`."""
+        if not isinstance(payload, dict):
+            return False
+        filename = str(payload.get("filename") or "").strip()
+        raw_dir = payload.get("path_dir") or ""
+        path_dir = "/".join([str(p).strip("/") for p in raw_dir if p]) if isinstance(raw_dir, list) else str(raw_dir).strip("/")
+        if not filename:
+            return False
+        rel_path = f"{path_dir}/{filename}" if path_dir else filename
+        try:
+            async with self.get_session() as session:
+                existing = await self.repository.get_by_file_path(session, rel_path)
+                if not existing:
+                    return False
+                await session.delete(existing)
+                await session.commit()
+                return True
+        except Exception:
+            return False
+
+    async def sync_provider(
+        self,
+        *,
+        backend: str | None = None,
+        prefix: str = "",
+        prune_missing: bool = False,
+        uploaded_by: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Parcourt tous les objets d'un fournisseur (disque local, S3, MinIO, GCS...)
+        via `app.storage.list_objects()` et les synchronise dans `melodi_media`.
+        """
+        app = getattr(self.module, "app", None)
+        if not app or not getattr(app, "storage", None):
+            raise MediaError("Service app.storage indisponible.", status_code=503)
+
+        target_backend = (backend or app.storage.get_default_backend_name() or "local").strip().lower()
+        caps = app.storage.get_capabilities(target_backend)
+        if not caps.supports_list_objects:
+            raise MediaValidationError(f"Le fournisseur '{target_backend}' ne supporte pas list_objects().")
+
+        clean_prefix = (prefix or "").strip().strip("/")
+        cursor: str | None = None
+        scanned = 0
+        imported = 0
+        already_tracked = 0
+        seen_paths: set[str] = set()
+
+        while True:
+            list_res = await app.storage.list_objects(
+                prefix=clean_prefix,
+                cursor=cursor,
+                limit=100,
+                backend=target_backend,
+            )
+            files = [o for o in list_res.items if not o.is_dir]
+            if files:
+                rel_paths = [o.relative_path for o in files]
+                existing_map = await self.repo.get_by_backend_and_paths(target_backend, rel_paths)
+                for obj in files:
+                    scanned += 1
+                    seen_paths.add(obj.relative_path)
+                    if obj.relative_path in existing_map:
+                        already_tracked += 1
+                        continue
+                    await self.register_from_storage_upload(
+                        filename=obj.filename,
+                        path_dir=obj.path_dir,
+                        file_size=obj.file_size,
+                        mime_type=obj.mime_type,
+                        storage_backend=target_backend,
+                        original_filename=obj.filename,
+                        folder=obj.path_dir.split("/")[0] if obj.path_dir else "synced",
+                        uploaded_by=uploaded_by,
+                        is_public=False,
+                        source_module="storage_sync",
+                        metadata={"synced_from_provider": True, "etag": obj.etag},
+                    )
+                    imported += 1
+
+            cursor = list_res.next_cursor
+            if not cursor:
+                break
+
+        pruned = 0
+        if prune_missing:
+            rows, _ = await self.repo.list_media(storage_backend=target_backend, active_only=True, limit=10000)
+            for row in rows:
+                if clean_prefix and not (row.relative_path == clean_prefix or row.relative_path.startswith(clean_prefix + "/")):
+                    continue
+                if row.relative_path not in seen_paths:
+                    await self.repo.update_media(row.id, {"is_active": False})
+                    pruned += 1
+
+        return {
+            "backend": target_backend,
+            "prefix": clean_prefix,
+            "scanned": scanned,
+            "imported": imported,
+            "already_tracked": already_tracked,
+            "pruned": pruned,
+        }
 
     async def resolve_batch(self, media_ids: list[str]) -> dict[str, dict[str, Any]]:
         if not media_ids:

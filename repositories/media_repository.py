@@ -43,6 +43,7 @@ class MediaRepository:
         media_type: str | None = None,
         folder: str | None = None,
         source_module: str | None = None,
+        storage_backend: str | None = None,
         active_only: bool = False,
         ids: Sequence[str] | None = None,
         limit: int | None = None,
@@ -59,6 +60,8 @@ class MediaRepository:
                 stmt = stmt.where(MediaModel.folder == folder.strip())
             if source_module:
                 stmt = stmt.where(MediaModel.source_module == source_module.strip())
+            if storage_backend and storage_backend.strip().lower() not in ("all", "*"):
+                stmt = stmt.where(MediaModel.storage_backend == storage_backend.strip().lower())
             if ids:
                 norm_ids = [str(i).strip() for i in ids if i]
                 if norm_ids:
@@ -87,6 +90,19 @@ class MediaRepository:
             return (await session.execute(select(MediaModel).where(MediaModel.id == media_id))).scalar_one_or_none()
         async with self.module.app.db.get_session() as own:
             return (await own.execute(select(MediaModel).where(MediaModel.id == media_id))).scalar_one_or_none()
+
+    async def get_by_backend_and_paths(self, storage_backend: str, relative_paths: Sequence[str]) -> dict[str, MediaModel]:
+        paths = [str(p).strip().strip("/") for p in relative_paths if p]
+        if not paths:
+            return {}
+        backend_norm = (storage_backend or "local").strip().lower()
+        async with self.module.app.db.get_session() as own:
+            stmt = select(MediaModel).where(
+                MediaModel.storage_backend == backend_norm,
+                MediaModel.relative_path.in_(paths),
+            )
+            rows = (await own.execute(stmt)).scalars().all()
+            return {r.relative_path: r for r in rows}
 
     async def create_media(self, data: dict[str, Any], session: Any = None) -> MediaModel:
         if session is not None:

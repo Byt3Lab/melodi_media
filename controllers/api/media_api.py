@@ -76,6 +76,7 @@ class MediaAPIController:
                 media_type=q.get("media_type") or None,
                 folder=q.get("folder") or None,
                 source_module=q.get("source_module") or None,
+                storage_backend=q.get("storage_backend") or q.get("backend") or None,
                 limit=limit,
                 offset=offset,
             )
@@ -136,6 +137,47 @@ class MediaAPIController:
             return MediaAPIController._error_response(response, exc)
 
     @staticmethod
+    @require_permission("melodi_media.media:upload")
+    async def register_storage_upload(request: Request, response: Response):
+        """
+        POST /api/melodi_media/media/register-upload
+        Enregistre dans la médiathèque un fichier déjà uploadé via `app.storage`
+        (upload chunked/presigned) sans relire son contenu en mémoire.
+        """
+        try:
+            body = await MediaAPIController._read_json(request)
+            user = getattr(request, "user", None)
+            uid = getattr(user, "id", None) if user is not None and not isinstance(user, dict) else (user or {}).get("id")
+
+            file_info = body.get("file") if isinstance(body.get("file"), dict) else body
+            meta_obj = file_info.get("metadata") if isinstance(file_info.get("metadata"), dict) else {}
+
+            data = await MediaAPIController._get_service(request).register_from_storage_upload(
+                filename=str(file_info.get("filename") or ""),
+                path_dir=str(file_info.get("path_dir") or ""),
+                file_size=int(file_info.get("file_size") or file_info.get("size_bytes") or 0),
+                mime_type=file_info.get("mime_type") or None,
+                storage_backend=str(file_info.get("storage_backend") or "local"),
+                sha256=body.get("sha256") or meta_obj.get("sha256") or None,
+                original_filename=body.get("original_filename") or file_info.get("filename") or None,
+                folder=str(body.get("folder") or file_info.get("path_dir") or "general"),
+                title=body.get("title") or None,
+                alt_text=body.get("alt_text") or None,
+                tags=body.get("tags") or None,
+                uploaded_by=str(uid) if uid else None,
+                is_public=bool(body.get("is_public", False)),
+                source_module=body.get("source_module") or body.get("module_slug") or None,
+                source_entity_type=body.get("source_entity_type") or None,
+                source_entity_id=body.get("source_entity_id") or None,
+                source_reference=body.get("source_reference") or None,
+                source_url=body.get("source_url") or None,
+                metadata=meta_obj,
+            )
+            return response.render_json({"success": True, "data": data}, status_code=201)
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
     @require_permission("melodi_media.media:manage")
     async def update_media(request: Request, response: Response):
         try:
@@ -164,5 +206,92 @@ class MediaAPIController:
             body = await MediaAPIController._read_json(request)
             data = await MediaAPIController._get_service(request).resolve_batch(body.get("media_ids") or [])
             return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_media.media:read")
+    async def list_storage_providers(request: Request, response: Response):
+        """GET /api/melodi_media/storage/providers — Liste les fournisseurs de stockage actifs."""
+        try:
+            data = await MediaAPIController._get_service(request).list_storage_providers()
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_media.media:read")
+    async def browse_provider_objects(request: Request, response: Response):
+        """GET /api/melodi_media/storage/objects?backend=s3&prefix=...&cursor=...&limit=50"""
+        try:
+            q = MediaAPIController._query(request)
+            limit = int(q.get("limit") or 50)
+            data = await MediaAPIController._get_service(request).browse_provider_objects(
+                backend=q.get("backend") or q.get("storage_backend") or None,
+                prefix=str(q.get("prefix") or ""),
+                cursor=q.get("cursor") or None,
+                limit=limit,
+            )
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_media.media:upload")
+    async def import_provider_object(request: Request, response: Response):
+        """POST /api/melodi_media/storage/import-object — Catalogue un fichier existant du provider dans la Médiathèque."""
+        try:
+            body = await MediaAPIController._read_json(request)
+            user = getattr(request, "user", None)
+            uid = getattr(user, "id", None) if user is not None and not isinstance(user, dict) else (user or {}).get("id")
+            data = await MediaAPIController._get_service(request).import_provider_object(
+                backend=str(body.get("backend") or body.get("storage_backend") or "local"),
+                filename=str(body.get("filename") or ""),
+                path_dir=str(body.get("path_dir") or ""),
+                folder=body.get("folder") or None,
+                uploaded_by=str(uid) if uid else None,
+                source_module=body.get("source_module") or None,
+            )
+            return response.render_json({"success": True, "data": data}, status_code=201)
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_media.media:manage")
+    async def sync_provider(request: Request, response: Response):
+        """
+        POST /api/melodi_media/storage/sync
+        Synchronise dans melodi_media tous les fichiers d'un fournisseur (local, S3, MinIO, GCS...).
+        Si `background=true` et TaskManager disponible, délègue en tâche asynchrone (202 Accepted).
+        """
+        try:
+            body = await MediaAPIController._read_json(request)
+            user = getattr(request, "user", None)
+            uid = getattr(user, "id", None) if user is not None and not isinstance(user, dict) else (user or {}).get("id")
+            backend = body.get("backend") or body.get("storage_backend") or None
+            prefix = str(body.get("prefix") or "")
+            prune_missing = bool(body.get("prune_missing", False))
+            run_bg = bool(body.get("background", False))
+
+            if run_bg and getattr(request.app, "task_manager", None) is not None:
+                task_id = await request.app.task_manager.dispatch(
+                    "melodi_media.sync_provider",
+                    backend=backend,
+                    prefix=prefix,
+                    prune_missing=prune_missing,
+                    uploaded_by=str(uid) if uid else None,
+                )
+                return response.render_json(
+                    {"success": True, "data": {"async": True, "task_id": str(task_id)}},
+                    status_code=202,
+                )
+
+            data = await MediaAPIController._get_service(request).sync_provider(
+                backend=backend,
+                prefix=prefix,
+                prune_missing=prune_missing,
+                uploaded_by=str(uid) if uid else None,
+            )
+            return response.render_json({"success": True, "data": {**data, "async": False}})
         except Exception as exc:
             return MediaAPIController._error_response(response, exc)

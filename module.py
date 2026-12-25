@@ -47,7 +47,12 @@ class MelodiMediaModule(ApplicationModule):
             router.add_route("/stats", MediaAPIController.stats, methods=["GET"])
             router.add_route("/media", MediaAPIController.list_media, methods=["GET"])
             router.add_route("/media/upload", MediaAPIController.upload_media, methods=["POST"])
+            router.add_route("/media/register-upload", MediaAPIController.register_storage_upload, methods=["POST"])
             router.add_route("/media/resolve", MediaAPIController.resolve_batch, methods=["POST"])
+            router.add_route("/storage/providers", MediaAPIController.list_storage_providers, methods=["GET"])
+            router.add_route("/storage/objects", MediaAPIController.browse_provider_objects, methods=["GET"])
+            router.add_route("/storage/import-object", MediaAPIController.import_provider_object, methods=["POST"])
+            router.add_route("/storage/sync", MediaAPIController.sync_provider, methods=["POST"])
             router.add_route("/media/<media_id>", MediaAPIController.get_media, methods=["GET"])
             router.add_route("/media/<media_id>", MediaAPIController.update_media, methods=["PUT"])
             router.add_route("/media/<media_id>", MediaAPIController.delete_media, methods=["DELETE"])
@@ -113,9 +118,55 @@ class MelodiMediaModule(ApplicationModule):
             await self.run_dev_migrations()
 
         self._register_actions()
+        self._register_storage_tracking_hooks()
+        self._register_tasks()
         self._register_routes()
         self._register_navigation()
         await self.integration_with_module("base", self._integrate_with_base)
+
+    def _register_storage_tracking_hooks(self) -> None:
+        """Abonne melodi_media aux hooks Core de stockage pour suivre automatiquement tous les fichiers."""
+        hooks = getattr(getattr(self, "app", None), "hooks", None)
+        if hooks is None or not hasattr(hooks, "add_action"):
+            return
+
+        async def _on_storage_saved(payload: dict[str, Any]):
+            if getattr(self, "media_service", None):
+                await self.media_service.handle_storage_file_saved(payload)
+
+        async def _on_storage_meta_updated(payload: dict[str, Any]):
+            if getattr(self, "media_service", None):
+                await self.media_service.handle_storage_metadata_updated(payload)
+
+        async def _on_storage_deleted(payload: dict[str, Any]):
+            if getattr(self, "media_service", None):
+                await self.media_service.handle_storage_file_deleted(payload)
+
+        hooks.add_action("storage.file.saved", _on_storage_saved)
+        hooks.add_action("storage.upload.completed", _on_storage_saved)
+        hooks.add_action("storage.file.metadata_updated", _on_storage_meta_updated)
+        hooks.add_action("storage.file.deleted", _on_storage_deleted)
+
+    def _register_tasks(self) -> None:
+        """Enregistre la tâche asynchrone de synchronisation de fournisseur dans TaskManager."""
+        try:
+            from core.tasks.registry import task
+
+            @task("melodi_media.sync_provider", module="melodi_media")
+            async def sync_provider_task(
+                backend: str | None = None,
+                prefix: str = "",
+                prune_missing: bool = False,
+                uploaded_by: str | None = None,
+            ) -> dict[str, Any]:
+                return await self.media_service.sync_provider(
+                    backend=backend,
+                    prefix=prefix,
+                    prune_missing=bool(prune_missing),
+                    uploaded_by=uploaded_by,
+                )
+        except Exception:
+            pass
 
     # ─── Handlers d'Actions Inter-Modules ──────────────────────────────────────
 
