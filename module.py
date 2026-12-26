@@ -3,8 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from core.module import ApplicationModule, Permission
+from core.utils.url import _url
+from modules.melodi_media.components import media_picker_comp
 from modules.melodi_media.config import MediaTables
 from modules.melodi_media.controllers.api import MediaAPIController
+from modules.melodi_media.controllers.api.media_governance_api import MediaGovernanceAPIController
 from modules.melodi_media.controllers.web import MediaWebController
 from modules.melodi_media.services import MediaService
 
@@ -25,9 +28,18 @@ class MelodiMediaModule(ApplicationModule):
         ]
 
     async def run_dev_migrations(self) -> None:
+        from sqlalchemy import text
         from modules.melodi_media.models import MediaModel
 
         await self.app.db.create_all([MediaModel])
+        try:
+            async with self.app.db.get_session() as session:
+                await session.execute(
+                    text(f"ALTER TABLE {MediaTables.MEDIA} ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP NULL")
+                )
+                await session.commit()
+        except Exception:
+            pass
 
     def _register_actions(self) -> None:
         self.add_action("media.list", self.action_list_media)
@@ -49,12 +61,22 @@ class MelodiMediaModule(ApplicationModule):
             router.add_route("/media/upload", MediaAPIController.upload_media, methods=["POST"])
             router.add_route("/media/register-upload", MediaAPIController.register_storage_upload, methods=["POST"])
             router.add_route("/media/resolve", MediaAPIController.resolve_batch, methods=["POST"])
+            router.add_route("/media/bulk", MediaGovernanceAPIController.bulk_action, methods=["POST"])
+            router.add_route("/media/check-duplicate", MediaGovernanceAPIController.check_duplicate, methods=["GET"])
+            router.add_route("/trash/purge", MediaGovernanceAPIController.purge_trash, methods=["POST"])
+            router.add_route("/folders/tree", MediaAPIController.get_folder_tree, methods=["GET"])
             router.add_route("/storage/providers", MediaAPIController.list_storage_providers, methods=["GET"])
             router.add_route("/storage/objects", MediaAPIController.browse_provider_objects, methods=["GET"])
+            router.add_route("/storage/folders", MediaAPIController.create_provider_folder, methods=["POST"])
             router.add_route("/storage/import-object", MediaAPIController.import_provider_object, methods=["POST"])
             router.add_route("/storage/sync", MediaAPIController.sync_provider, methods=["POST"])
+            router.add_route("/storage/breakdown", MediaGovernanceAPIController.storage_breakdown, methods=["GET"])
+            router.add_route("/storage/audit", MediaGovernanceAPIController.storage_audit, methods=["GET"])
             router.add_route("/media/<media_id>", MediaAPIController.get_media, methods=["GET"])
             router.add_route("/media/<media_id>", MediaAPIController.update_media, methods=["PUT"])
+            router.add_route("/media/<media_id>/visibility", MediaAPIController.set_visibility, methods=["POST"])
+            router.add_route("/media/<media_id>/restore", MediaGovernanceAPIController.restore_media, methods=["POST"])
+            router.add_route("/media/<media_id>/share", MediaGovernanceAPIController.create_share_link, methods=["POST"])
             router.add_route("/media/<media_id>", MediaAPIController.delete_media, methods=["DELETE"])
 
         self.admin_router.add_route("", MediaWebController.index, methods=["GET"])
@@ -110,6 +132,30 @@ class MelodiMediaModule(ApplicationModule):
             description="Détache uploaded_by d'un média lorsqu'un utilisateur est supprimé.",
         )
 
+    def _register_components(self) -> None:
+        if getattr(self, "app", None) and getattr(self.app, "component_registry", None):
+            self.register_many_components({
+                "media_picker": media_picker_comp,
+                "media_picker_comp": media_picker_comp,
+            })
+
+    def _register_assets(self) -> None:
+        def _resolve_url(context: dict[str, Any]) -> str:
+            opts: dict[str, Any] = {"module": "melodi_media", "path": ["components", "index.js"]}
+            if context.get("app_version"):
+                opts["v"] = context["app_version"]
+            return _url("static", opts)
+
+        self.enqueue_script(
+            "melodi-media-components",
+            _resolve_url,
+            scope="all",
+            priority=20,
+            deps=("base-components-index",),
+            location="body",
+            type="module",
+        )
+
     async def load(self) -> None:
         self.permissions = self._get_permissions()
         self.media_service = MediaService(self)
@@ -122,6 +168,8 @@ class MelodiMediaModule(ApplicationModule):
         self._register_tasks()
         self._register_routes()
         self._register_navigation()
+        self._register_components()
+        self._register_assets()
         await self.integration_with_module("base", self._integrate_with_base)
 
     def _register_storage_tracking_hooks(self) -> None:
@@ -142,10 +190,15 @@ class MelodiMediaModule(ApplicationModule):
             if getattr(self, "media_service", None):
                 await self.media_service.handle_storage_file_deleted(payload)
 
+        async def _on_storage_transferred(payload: dict[str, Any]):
+            if getattr(self, "media_service", None):
+                await self.media_service.handle_storage_file_transferred(payload)
+
         hooks.add_action("storage.file.saved", _on_storage_saved)
         hooks.add_action("storage.upload.completed", _on_storage_saved)
         hooks.add_action("storage.file.metadata_updated", _on_storage_meta_updated)
         hooks.add_action("storage.file.deleted", _on_storage_deleted)
+        hooks.add_action("storage.file.transferred", _on_storage_transferred)
 
     def _register_tasks(self) -> None:
         """Enregistre la tâche asynchrone de synchronisation de fournisseur dans TaskManager."""
@@ -164,6 +217,13 @@ class MelodiMediaModule(ApplicationModule):
                     prefix=prefix,
                     prune_missing=bool(prune_missing),
                     uploaded_by=uploaded_by,
+                )
+
+            @task("melodi_media.purge_trash", module="melodi_media")
+            async def purge_trash_task(older_than_days: int = 30, storage_backend: str | None = None) -> dict[str, Any]:
+                return await self.media_service.governance.purge_trash(
+                    older_than_days=older_than_days,
+                    storage_backend=storage_backend,
                 )
         except Exception:
             pass

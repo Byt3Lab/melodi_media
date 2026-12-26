@@ -91,9 +91,12 @@ def _remove_file_sync(path: str) -> None:
 
 class MediaService:
     def __init__(self, module: Any, *, storage_root: str | None = None) -> None:
+        from modules.melodi_media.services.media_governance_service import MediaGovernanceService
+
         self.module = module
         self.repo = MediaRepository(module)
         self.storage_root = os.path.realpath(storage_root or MediaConfig.STORAGE_ROOT)
+        self.governance = MediaGovernanceService(self)
 
     def resolve_safe_disk_path(self, relative_path: str) -> str:
         """Garantit que le chemin résolu reste strictement confiné dans `storage_root`."""
@@ -130,12 +133,118 @@ class MediaService:
                 or "Suppression refusée : ce média est référencé par un autre module."
             )
 
-    async def get_stats(self) -> dict[str, int]:
-        return await self.repo.get_stats()
+    async def get_stats(self, storage_backend: str | None = None) -> dict[str, int]:
+        return await self.repo.get_stats(storage_backend=storage_backend)
 
     async def list_media(self, **kwargs: Any) -> dict[str, Any]:
+        import math
+
+        limit = kwargs.get("limit")
+        offset = kwargs.get("offset")
         items, total = await self.repo.list_media(**kwargs)
-        return {"items": [m.to_dict() for m in items], "total": total}
+        eff_limit = MediaConfig.DEFAULT_LIMIT if limit is None else max(1, min(int(limit), MediaConfig.MAX_LIMIT))
+        eff_offset = 0 if offset is None else max(0, int(offset))
+        total_pages = max(1, math.ceil(total / eff_limit)) if total > 0 else 1
+        page = (eff_offset // eff_limit) + 1
+        return {
+            "items": [m.to_dict() for m in items],
+            "total": total,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "page": page,
+            "total_pages": total_pages,
+            "has_prev": page > 1,
+            "has_next": page < total_pages,
+        }
+
+    async def get_folder_tree(
+        self,
+        *,
+        storage_backend: str | None = None,
+        media_type: str | None = None,
+        source_module: str | None = None,
+        search: str | None = None,
+        is_public: bool | None = None,
+    ) -> dict[str, Any]:
+        """Construit l'arborescence hiérarchique des dossiers avec compteurs de fichiers et tailles."""
+        rows = await self.repo.get_folder_tree_rows(
+            storage_backend=storage_backend,
+            media_type=media_type,
+            source_module=source_module,
+            search=search,
+            is_public=is_public,
+        )
+
+        root_children: dict[str, dict[str, Any]] = {}
+        root_direct_files = 0
+        total_files = 0
+        total_size = 0
+
+        for rel_path, fsize in rows:
+            total_files += 1
+            total_size += fsize
+            clean = rel_path.replace("\\", "/").strip("/")
+            parts = [p for p in clean.split("/") if p]
+            if len(parts) <= 1:
+                root_direct_files += 1
+                continue
+
+            dir_parts = parts[:-1]
+            cur_map = root_children
+            acc_path = ""
+            for idx, seg in enumerate(dir_parts):
+                acc_path = f"{acc_path}/{seg}" if acc_path else seg
+                node = cur_map.get(seg)
+                if node is None:
+                    node = {
+                        "name": seg,
+                        "path": acc_path,
+                        "file_count": 0,
+                        "direct_file_count": 0,
+                        "total_size_bytes": 0,
+                        "_children": {},
+                    }
+                    cur_map[seg] = node
+                node["file_count"] += 1
+                node["total_size_bytes"] += fsize
+                if idx == len(dir_parts) - 1:
+                    node["direct_file_count"] += 1
+                cur_map = node["_children"]
+
+        def _finalize(node_map: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+            out = []
+            for key in sorted(node_map.keys(), key=lambda s: s.lower()):
+                n = node_map[key]
+                out.append({
+                    "name": n["name"],
+                    "path": n["path"],
+                    "file_count": n["file_count"],
+                    "direct_file_count": n["direct_file_count"],
+                    "total_size_bytes": n["total_size_bytes"],
+                    "children": _finalize(n["_children"]),
+                })
+            return out
+
+        return {
+            "total_files": total_files,
+            "root_direct_files": root_direct_files,
+            "total_size_bytes": total_size,
+            "tree": _finalize(root_children),
+        }
+
+    async def create_provider_folder(self, *, path_dir: str, backend: str | None = None) -> dict[str, Any]:
+        """Crée un dossier physique (ou préfixe marqueur S3/GCS) sur le provider ciblé."""
+        app = getattr(self.module, "app", None)
+        if not app or not getattr(app, "storage", None):
+            raise MediaError("Service app.storage indisponible.", status_code=503)
+        target_backend = (backend or app.storage.get_default_backend_name() or "local").strip().lower()
+        try:
+            obj = await app.storage.create_folder(path_dir, backend=target_backend)
+            return obj.to_dict() if hasattr(obj, "to_dict") else {"path_dir": path_dir, "storage_backend": target_backend}
+        except ValueError as exc:
+            raise MediaValidationError(str(exc)) from exc
+        except NotImplementedError as exc:
+            raise MediaValidationError(str(exc)) from exc
 
     async def get_media(self, media_id: str) -> dict[str, Any]:
         mid = str(media_id or "").strip()
@@ -360,14 +469,52 @@ class MediaService:
         updated = await self.repo.update_media(mid, updates)
         if not updated:
             raise MediaNotFoundError(f"Média introuvable : {mid}")
+        if "is_public" in updates:
+            await self._sync_provider_visibility(updated)
         result = updated.to_dict()
         await self._emit_event("media.updated", result)
         return result
 
-    async def delete_media(self, media_id: str) -> dict[str, Any]:
+    async def _sync_provider_visibility(self, entity: Any) -> None:
+        """Propage le statut public/privé vers le provider de stockage (best-effort)."""
+        app = getattr(self.module, "app", None)
+        if not app or not getattr(app, "storage", None):
+            return
+        try:
+            meta_obj = json.loads(entity.metadata_json or "{}") if entity.metadata_json else {}
+        except Exception:
+            meta_obj = {}
+        if not isinstance(meta_obj, dict):
+            meta_obj = {}
+        fname = meta_obj.get("storage_filename") or entity.filename
+        if "storage_path_dir" in meta_obj:
+            pdir = str(meta_obj.get("storage_path_dir") or "")
+        elif "/" in (entity.relative_path or ""):
+            pdir = (entity.relative_path or "").rsplit("/", 1)[0]
+        else:
+            pdir = ""
+        vis = "public" if bool(entity.is_public) else "private"
+        try:
+            await app.storage.set_visibility(fname, vis, path_dir=pdir, backend=entity.storage_backend or "local")
+        except (NotImplementedError, FileNotFoundError):
+            pass
+        except Exception:
+            pass
+
+    async def set_visibility(self, media_id: str, is_public: bool) -> dict[str, Any]:
+        """Bascule la visibilité d'un média (public/privé) en base et sur son provider."""
+        return await self.update_metadata(media_id, {"is_public": bool(is_public)})
+
+    async def _check_before_delete_veto(self, entity: Any) -> None:
+        async with self.module.app.db.get_session() as session:
+            await self._run_before_delete(entity, entity.id, session)
+
+    async def delete_media(self, media_id: str, *, permanent: bool = True) -> dict[str, Any]:
         mid = str(media_id or "").strip()
         if not mid:
             raise MediaValidationError("media_id requis.")
+        if not permanent:
+            return await self.governance.soft_delete_media(mid)
 
         rel_path = None
         backend_name = "local"
@@ -455,6 +602,7 @@ class MediaService:
         prefix: str = "",
         cursor: str | None = None,
         limit: int = 50,
+        delimiter: str | None = "/",
     ) -> dict[str, Any]:
         """
         Explore directement les fichiers présents sur un provider (Local, S3, MinIO, GCS...)
@@ -465,8 +613,9 @@ class MediaService:
             raise MediaError("Service app.storage indisponible.", status_code=503)
 
         target_backend = (backend or app.storage.get_default_backend_name() or "local").strip().lower()
+        backend_obj = app.storage.get_backend(target_backend)
         caps = app.storage.get_capabilities(target_backend)
-        if not caps.supports_list_objects:
+        if not caps.supports_list_objects and not hasattr(backend_obj, "list_objects"):
             return {
                 "backend": target_backend,
                 "supports_list_objects": False,
@@ -480,6 +629,7 @@ class MediaService:
                 prefix=prefix or "",
                 cursor=cursor,
                 limit=max(1, min(int(limit or 50), 200)),
+                delimiter=delimiter,
                 backend=target_backend,
             )
         except NotImplementedError:
@@ -745,6 +895,135 @@ class MediaService:
             "already_tracked": already_tracked,
             "pruned": pruned,
         }
+
+    async def handle_storage_file_transferred(self, payload: dict[str, Any] | None) -> dict[str, Any] | None:
+        """
+        Gestionnaire du hook `storage.file.transferred` :
+        - En mode `move` : met à jour la fiche `MediaModel` existante (`storage_backend`, `relative_path`,
+          `public_url`, `metadata_json`) en conservant exactement le même `media_id` (zéro rupture VirtualFK).
+        - En mode `copy` : catalogue la nouvelle copie sur le provider destination (idempotent).
+        """
+        if not isinstance(payload, dict):
+            return None
+
+        from urllib.parse import urlencode
+
+        src_backend = str(payload.get("source_backend") or "").strip().lower()
+        dst_backend = str(payload.get("target_backend") or "").strip().lower()
+        mode = str(payload.get("mode") or "copy").strip().lower()
+        filename = str(payload.get("filename") or "").strip()
+        target_filename = str(payload.get("target_filename") or filename).strip()
+        src_dir = str(payload.get("source_path_dir") or "").strip().strip("/")
+        dst_dir = str(payload.get("target_path_dir") or src_dir).strip().strip("/")
+        file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
+        sha256 = payload.get("sha256") or (file_info.get("metadata") or {}).get("sha256")
+
+        if not dst_backend or not target_filename:
+            return None
+
+        src_rel = f"{src_dir}/{filename}" if src_dir else filename
+        dst_rel = f"{dst_dir}/{target_filename}" if dst_dir else target_filename
+
+        if mode == "move" and src_backend and filename:
+            existing_map = await self.repo.get_by_backend_and_paths(src_backend, [src_rel])
+            if src_rel in existing_map:
+                existing = existing_map[src_rel]
+                try:
+                    meta_obj = json.loads(existing.metadata_json or "{}") if existing.metadata_json else {}
+                except Exception:
+                    meta_obj = {}
+                if not isinstance(meta_obj, dict):
+                    meta_obj = {}
+                meta_obj["storage_filename"] = target_filename
+                meta_obj["storage_path_dir"] = dst_dir
+                meta_obj["managed_by_core_storage"] = True
+                meta_obj["migrated_from_backend"] = src_backend
+
+                dl_query = urlencode({
+                    "filename": target_filename,
+                    "path_dir": dst_dir,
+                    "backend": dst_backend,
+                })
+                updates: dict[str, Any] = {
+                    "storage_backend": dst_backend,
+                    "filename": target_filename,
+                    "relative_path": dst_rel,
+                    "public_url": f"/api/base/storage/files/download?{dl_query}",
+                    "metadata_json": json.dumps(meta_obj, ensure_ascii=False),
+                }
+                if sha256:
+                    updates["sha256"] = str(sha256).strip()
+                if payload.get("file_size"):
+                    updates["size_bytes"] = int(payload["file_size"])
+
+                updated = await self.repo.update_media(existing.id, updates)
+                if updated:
+                    # Synchroniser la visibilité sur le provider cible avec la fiche MediaModel conservée
+                    try:
+                        storage = getattr(self.module.app, "storage", None)
+                        if storage is not None and hasattr(storage, "set_visibility"):
+                            desired_vis = "public" if existing.is_public else "private"
+                            await storage.set_visibility(target_filename, desired_vis, path_dir=dst_dir, backend=dst_backend)
+                    except Exception:
+                        pass
+                    result = updated.to_dict()
+                    await self._emit_event("media.updated", result)
+                    return result
+
+        # Mode copy (ou fichier source non encore catalogué) : cloner les métadonnées métier d'origine si présentes
+        src_media = None
+        if src_backend and filename:
+            src_map = await self.repo.get_by_backend_and_paths(src_backend, [src_rel])
+            src_media = src_map.get(src_rel)
+
+        cloned_meta: dict[str, Any] = {"transferred_from": src_backend, "transfer_mode": mode}
+        if src_media is not None:
+            try:
+                orig_meta = json.loads(src_media.metadata_json or "{}") if src_media.metadata_json else {}
+                if isinstance(orig_meta, dict):
+                    cloned_meta = {**orig_meta, **cloned_meta, "copied_from_media_id": src_media.id}
+            except Exception:
+                pass
+
+        is_public_val = (
+            bool(src_media.is_public)
+            if src_media is not None
+            else (str(payload.get("visibility") or "public").lower() == "public")
+        )
+        # Propager la visibilité réelle sur le provider destination
+        try:
+            storage = getattr(self.module.app, "storage", None)
+            if storage is not None and hasattr(storage, "set_visibility"):
+                await storage.set_visibility(
+                    target_filename,
+                    "public" if is_public_val else "private",
+                    path_dir=dst_dir,
+                    backend=dst_backend,
+                )
+        except Exception:
+            pass
+
+        return await self.register_from_storage_upload(
+            filename=target_filename,
+            path_dir=dst_dir,
+            file_size=int(payload.get("file_size") or file_info.get("file_size") or (src_media.size_bytes if src_media else 0) or 0),
+            mime_type=file_info.get("mime_type") or (src_media.mime_type if src_media else None),
+            storage_backend=dst_backend,
+            sha256=sha256 or (src_media.sha256 if src_media else None),
+            original_filename=(src_media.original_filename if src_media else target_filename),
+            folder=(src_media.folder if src_media and src_media.folder else (dst_dir.split("/")[0] if dst_dir else "transferred")),
+            title=(src_media.title if src_media else None),
+            alt_text=(src_media.alt_text if src_media else None),
+            tags=(src_media.tags if src_media else None),
+            uploaded_by=(src_media.uploaded_by if src_media else None),
+            is_public=is_public_val,
+            source_module=(src_media.source_module if src_media and src_media.source_module else "storage_transfer"),
+            source_entity_type=(src_media.source_entity_type if src_media else None),
+            source_entity_id=(src_media.source_entity_id if src_media else None),
+            source_reference=(src_media.source_reference if src_media else None),
+            source_url=(src_media.source_url if src_media else None),
+            metadata=cloned_meta,
+        )
 
     async def resolve_batch(self, media_ids: list[str]) -> dict[str, dict[str, Any]]:
         if not media_ids:

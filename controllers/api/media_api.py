@@ -60,7 +60,9 @@ class MediaAPIController:
     @require_permission("melodi_media.media:read")
     async def stats(request: Request, response: Response):
         try:
-            data = await MediaAPIController._get_service(request).get_stats()
+            q = MediaAPIController._query(request)
+            storage_backend = q.get("storage_backend") or q.get("backend")
+            data = await MediaAPIController._get_service(request).get_stats(storage_backend=storage_backend)
             return response.render_json({"success": True, "data": data})
         except Exception as exc:
             return MediaAPIController._error_response(response, exc)
@@ -71,17 +73,43 @@ class MediaAPIController:
         try:
             q = MediaAPIController._query(request)
             limit, offset = MediaAPIController._parse_pagination(q)
+            if q.get("page") is not None and str(q.get("page")).strip() != "":
+                try:
+                    page_num = max(1, int(q.get("page")))
+                    offset = (page_num - 1) * limit
+                except (TypeError, ValueError):
+                    pass
+            direct_only = str(q.get("direct_only") or "0").strip().lower() in ("1", "true", "yes")
+            only_deleted = str(q.get("only_deleted") or q.get("trash") or "0").strip().lower() in ("1", "true", "yes")
+            path_prefix = q.get("path_prefix")
+            is_public_filter = MediaAPIController._parse_visibility_filter(q)
             res = await MediaAPIController._get_service(request).list_media(
                 search=q.get("search") or q.get("q") or None,
                 media_type=q.get("media_type") or None,
                 folder=q.get("folder") or None,
                 source_module=q.get("source_module") or None,
                 storage_backend=q.get("storage_backend") or q.get("backend") or None,
+                path_prefix=str(path_prefix) if path_prefix is not None and str(path_prefix) != "" else None,
+                direct_only=direct_only,
+                is_public=is_public_filter,
+                only_deleted=only_deleted,
                 limit=limit,
                 offset=offset,
             )
             return response.render_json(
-                {"success": True, "data": res["items"], "meta": {"total": res["total"], "limit": limit, "offset": offset}}
+                {
+                    "success": True,
+                    "data": res["items"],
+                    "meta": {
+                        "total": res["total"],
+                        "limit": res["limit"],
+                        "offset": res["offset"],
+                        "page": res["page"],
+                        "total_pages": res["total_pages"],
+                        "has_prev": res["has_prev"],
+                        "has_next": res["has_next"],
+                    },
+                }
             )
         except Exception as exc:
             return MediaAPIController._error_response(response, exc)
@@ -194,7 +222,9 @@ class MediaAPIController:
         try:
             q = MediaAPIController._query(request)
             mid = request.params.get("media_id") or q.get("media_id") or q.get("id")
-            data = await MediaAPIController._get_service(request).delete_media(str(mid or ""))
+            raw_perm = q.get("permanent")
+            permanent = True if raw_perm is None else str(raw_perm).strip().lower() in ("1", "true", "yes")
+            data = await MediaAPIController._get_service(request).delete_media(str(mid or ""), permanent=permanent)
             return response.render_json({"success": True, "data": data})
         except Exception as exc:
             return MediaAPIController._error_response(response, exc)
@@ -226,13 +256,86 @@ class MediaAPIController:
         try:
             q = MediaAPIController._query(request)
             limit = int(q.get("limit") or 50)
+            raw_delim = q.get("delimiter")
+            delimiter = "/" if raw_delim is None else (str(raw_delim) or None)
             data = await MediaAPIController._get_service(request).browse_provider_objects(
                 backend=q.get("backend") or q.get("storage_backend") or None,
                 prefix=str(q.get("prefix") or ""),
                 cursor=q.get("cursor") or None,
                 limit=limit,
+                delimiter=delimiter,
             )
             return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    def _parse_visibility_filter(q: dict[str, Any]) -> bool | None:
+        raw_vis = str(q.get("visibility") or "").strip().lower()
+        if raw_vis == "public":
+            return True
+        if raw_vis == "private":
+            return False
+        raw_pub = q.get("is_public")
+        if raw_pub is None or str(raw_pub).strip() == "":
+            return None
+        v = str(raw_pub).strip().lower()
+        if v in ("1", "true", "yes", "public"):
+            return True
+        if v in ("0", "false", "no", "private"):
+            return False
+        return None
+
+    @staticmethod
+    @require_permission("melodi_media.media:read")
+    async def get_folder_tree(request: Request, response: Response):
+        """GET /api/melodi_media/folders/tree"""
+        try:
+            q = MediaAPIController._query(request)
+            data = await MediaAPIController._get_service(request).get_folder_tree(
+                storage_backend=q.get("storage_backend") or q.get("backend") or None,
+                media_type=q.get("media_type") or None,
+                source_module=q.get("source_module") or None,
+                search=q.get("search") or q.get("q") or None,
+                is_public=MediaAPIController._parse_visibility_filter(q),
+            )
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_media.media:manage")
+    async def set_visibility(request: Request, response: Response):
+        """POST /api/melodi_media/media/<media_id>/visibility"""
+        try:
+            mid = str(request.params.get("media_id") or "")
+            body = await MediaAPIController._read_json(request)
+            if "visibility" in body:
+                vis = str(body.get("visibility") or "").strip().lower()
+                if vis not in ("public", "private"):
+                    return response.render_json(
+                        {"success": False, "error": {"code": "VALIDATION_FAILED", "message": "visibility doit être 'public' ou 'private'."}},
+                        status_code=400,
+                    )
+                is_public = vis == "public"
+            else:
+                is_public = bool(body.get("is_public", False))
+            data = await MediaAPIController._get_service(request).set_visibility(mid, is_public)
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return MediaAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_media.media:upload")
+    async def create_provider_folder(request: Request, response: Response):
+        """POST /api/melodi_media/storage/folders"""
+        try:
+            body = await MediaAPIController._read_json(request)
+            data = await MediaAPIController._get_service(request).create_provider_folder(
+                path_dir=str(body.get("path_dir") or body.get("path") or ""),
+                backend=body.get("backend") or body.get("storage_backend") or None,
+            )
+            return response.render_json({"success": True, "data": data}, status_code=201)
         except Exception as exc:
             return MediaAPIController._error_response(response, exc)
 

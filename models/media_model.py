@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import Index
+from sqlalchemy import BigInteger, Index
 from core.orm.model import (
     BaseModel,
     Boolean,
@@ -48,6 +48,9 @@ class MediaModel(BaseModel):
         Index(f"ix_{MediaTables.MEDIA}_sha256", "sha256"),
         Index(f"ix_{MediaTables.MEDIA}_source_module", "source_module"),
         Index(f"ix_{MediaTables.MEDIA}_source_entity", "source_module", "source_entity_type", "source_entity_id"),
+        Index(f"ix_{MediaTables.MEDIA}_backend_path", "storage_backend", "relative_path"),
+        Index(f"ix_{MediaTables.MEDIA}_backend_active_created", "storage_backend", "is_active", "created_at"),
+        Index(f"ix_{MediaTables.MEDIA}_deleted_at", "deleted_at"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -55,7 +58,7 @@ class MediaModel(BaseModel):
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(120), default="application/octet-stream", nullable=False)
     media_type: Mapped[str] = mapped_column(String(24), default="other", nullable=False)  # image|video|audio|document|other
-    size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
 
     storage_backend: Mapped[str] = mapped_column(String(32), default="local", nullable=False)
     relative_path: Mapped[str] = mapped_column(String(500), nullable=False)
@@ -86,6 +89,7 @@ class MediaModel(BaseModel):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=_utcnow, onupdate=_utcnow, nullable=False
     )
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True, default=None)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -115,4 +119,6 @@ class MediaModel(BaseModel):
             "metadata": _loads_json(self.metadata_json, {}),
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "deleted_at": self.deleted_at.isoformat() if self.deleted_at else None,
+            "is_deleted": self.deleted_at is not None,
         }

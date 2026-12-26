@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["index.ts"],
+  "sourcesContent": ["// @ts-nocheck\n/**\n * Registre des composants r\u00E9actifs MelodiJS du module ``melodi_media``.\n */\nimport { MelodiMediaPicker } from './melodi-media-picker.js';\n\nexport const melodiMediaComponents = {\n  'melodi-media-picker': MelodiMediaPicker,\n  MelodiMediaPicker,\n};\n\nif (typeof window !== 'undefined') {\n  window.melodi = window.melodi || {};\n  if (typeof window.melodi.registerComponents === 'function') {\n    window.melodi.registerComponents(melodiMediaComponents);\n  } else {\n    window.melodi.components = Object.assign(window.melodi.components || {}, melodiMediaComponents);\n  }\n}\n\nexport { MelodiMediaPicker };\nexport default melodiMediaComponents;\n"],
+  "mappings": "AAIA,OAAS,qBAAAA,MAAyB,2BAE3B,MAAMC,EAAwB,CACnC,sBAAuBD,EACvB,kBAAAA,CACF,EAEI,OAAO,OAAW,MACpB,OAAO,OAAS,OAAO,QAAU,CAAC,EAC9B,OAAO,OAAO,OAAO,oBAAuB,WAC9C,OAAO,OAAO,mBAAmBC,CAAqB,EAEtD,OAAO,OAAO,WAAa,OAAO,OAAO,OAAO,OAAO,YAAc,CAAC,EAAGA,CAAqB,GAKlG,IAAOC,EAAQD",
+  "names": ["MelodiMediaPicker", "melodiMediaComponents", "index_default"]
+}

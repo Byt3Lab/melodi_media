@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from sqlalchemy import delete as sqla_delete, func, or_, select
@@ -17,23 +18,33 @@ class MediaRepository:
         off = 0 if offset is None else max(0, int(offset))
         return lim, off
 
-    async def get_stats(self) -> dict[str, int]:
+    async def get_stats(self, storage_backend: str | None = None) -> dict[str, int]:
+        backend = (storage_backend or "").strip().lower()
+        base_conds = [MediaModel.deleted_at.is_(None)]
+        if backend and backend != "all":
+            base_conds.append(MediaModel.storage_backend == backend)
+
         async with self.module.app.db.get_session() as session:
-            total = int((await session.execute(select(func.count(MediaModel.id)))).scalar() or 0)
-            images = int(
-                (await session.execute(select(func.count(MediaModel.id)).where(MediaModel.media_type == "image"))).scalar()
-                or 0
-            )
-            documents = int(
-                (await session.execute(select(func.count(MediaModel.id)).where(MediaModel.media_type == "document"))).scalar()
-                or 0
-            )
-            total_size = int((await session.execute(select(func.coalesce(func.sum(MediaModel.size_bytes), 0)))).scalar() or 0)
+            q_total = select(func.count(MediaModel.id)).where(*base_conds)
+            q_images = select(func.count(MediaModel.id)).where(*base_conds, MediaModel.media_type == "image")
+            q_docs = select(func.count(MediaModel.id)).where(*base_conds, MediaModel.media_type == "document")
+            q_size = select(func.coalesce(func.sum(MediaModel.size_bytes), 0)).where(*base_conds)
+            trash_conds = [MediaModel.deleted_at.is_not(None)]
+            if backend and backend != "all":
+                trash_conds.append(MediaModel.storage_backend == backend)
+            q_trash = select(func.count(MediaModel.id)).where(*trash_conds)
+
+            total = int((await session.execute(q_total)).scalar() or 0)
+            images = int((await session.execute(q_images)).scalar() or 0)
+            documents = int((await session.execute(q_docs)).scalar() or 0)
+            total_size = int((await session.execute(q_size)).scalar() or 0)
+            trash_count = int((await session.execute(q_trash)).scalar() or 0)
             return {
                 "total": total,
                 "images": images,
                 "documents": documents,
                 "total_size_bytes": total_size,
+                "trash_count": trash_count,
             }
 
     async def list_media(
@@ -44,7 +55,12 @@ class MediaRepository:
         folder: str | None = None,
         source_module: str | None = None,
         storage_backend: str | None = None,
+        path_prefix: str | None = None,
+        direct_only: bool = False,
+        is_public: bool | None = None,
         active_only: bool = False,
+        include_deleted: bool = False,
+        only_deleted: bool = False,
         ids: Sequence[str] | None = None,
         limit: int | None = None,
         offset: int | None = None,
@@ -52,8 +68,14 @@ class MediaRepository:
         lim, off = self._clamp_pagination(limit, offset)
         async with self.module.app.db.get_session() as session:
             stmt = select(MediaModel)
+            if only_deleted:
+                stmt = stmt.where(MediaModel.deleted_at.is_not(None))
+            elif not include_deleted:
+                stmt = stmt.where(MediaModel.deleted_at.is_(None))
             if active_only:
                 stmt = stmt.where(MediaModel.is_active.is_(True))
+            if is_public is not None:
+                stmt = stmt.where(MediaModel.is_public.is_(bool(is_public)))
             if media_type and media_type in ("image", "video", "audio", "document", "other"):
                 stmt = stmt.where(MediaModel.media_type == media_type)
             if folder:
@@ -62,6 +84,17 @@ class MediaRepository:
                 stmt = stmt.where(MediaModel.source_module == source_module.strip())
             if storage_backend and storage_backend.strip().lower() not in ("all", "*"):
                 stmt = stmt.where(MediaModel.storage_backend == storage_backend.strip().lower())
+            if path_prefix is not None and path_prefix.strip() != "":
+                clean_p = path_prefix.strip().strip("/")
+                if clean_p == "__root__":
+                    if direct_only:
+                        stmt = stmt.where(~MediaModel.relative_path.contains("/"))
+                elif clean_p:
+                    stmt = stmt.where(MediaModel.relative_path.like(f"{clean_p}/%"))
+                    if direct_only:
+                        stmt = stmt.where(~MediaModel.relative_path.like(f"{clean_p}/%/%"))
+            elif direct_only:
+                stmt = stmt.where(~MediaModel.relative_path.contains("/"))
             if ids:
                 norm_ids = [str(i).strip() for i in ids if i]
                 if norm_ids:
@@ -103,6 +136,41 @@ class MediaRepository:
             )
             rows = (await own.execute(stmt)).scalars().all()
             return {r.relative_path: r for r in rows}
+
+    async def get_folder_tree_rows(
+        self,
+        *,
+        storage_backend: str | None = None,
+        media_type: str | None = None,
+        source_module: str | None = None,
+        search: str | None = None,
+        is_public: bool | None = None,
+        active_only: bool = True,
+    ) -> list[tuple[str, int]]:
+        """Retourne uniquement (relative_path, size_bytes) pour bâtir l'arborescence des dossiers."""
+        async with self.module.app.db.get_session() as session:
+            stmt = select(MediaModel.relative_path, MediaModel.size_bytes).where(MediaModel.deleted_at.is_(None))
+            if active_only:
+                stmt = stmt.where(MediaModel.is_active.is_(True))
+            if is_public is not None:
+                stmt = stmt.where(MediaModel.is_public.is_(bool(is_public)))
+            if storage_backend and storage_backend.strip().lower() not in ("all", "*"):
+                stmt = stmt.where(MediaModel.storage_backend == storage_backend.strip().lower())
+            if media_type and media_type in ("image", "video", "audio", "document", "other"):
+                stmt = stmt.where(MediaModel.media_type == media_type)
+            if source_module:
+                stmt = stmt.where(MediaModel.source_module == source_module.strip())
+            if search:
+                q = search.strip().lower()
+                stmt = stmt.where(
+                    or_(
+                        func.lower(MediaModel.original_filename).contains(q),
+                        func.lower(func.coalesce(MediaModel.title, "")).contains(q),
+                        func.lower(func.coalesce(MediaModel.folder, "")).contains(q),
+                    )
+                )
+            rows = (await session.execute(stmt)).all()
+            return [(str(r[0] or ""), int(r[1] or 0)) for r in rows]
 
     async def create_media(self, data: dict[str, Any], session: Any = None) -> MediaModel:
         if session is not None:

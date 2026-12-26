@@ -83,10 +83,14 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
   let activeTab: 'gallery' | 'explorer' | 'upload' = 'gallery';
   let providers: Record<string, any>[] = [];
   let defaultProviderId = 'local';
-  let activeBackend: string = opts.backend || 'all'; // 'all' ou id d'un provider (ex: 'local', 's3')
+  let activeBackend: string = opts.backend || ''; // initialisé sur defaultProviderId au chargement
+  let backendInitialized = Boolean(opts.backend);
 
   let galleryItems: Record<string, any>[] = [];
   let galleryLoading = false;
+  let galleryPage = 1;
+  let galleryTotalPages = 1;
+  let galleryTotal = 0;
   let searchQuery = '';
   let filterType = opts.mediaType || '';
 
@@ -158,20 +162,29 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
       const data = payload.data || {};
       providers = Array.isArray(data.providers) ? data.providers : [];
       defaultProviderId = data.default_id || 'local';
+      if (!backendInitialized || !activeBackend) {
+        activeBackend = opts.backend || defaultProviderId;
+        backendInitialized = true;
+      }
       if (!providers.length) {
         providers = [{ id: 'local', name: 'Stockage Local', is_default: true }];
       }
     } catch {
       providers = [{ id: 'local', name: 'Stockage Local', is_default: true }];
       defaultProviderId = 'local';
+      if (!backendInitialized || !activeBackend) {
+        activeBackend = opts.backend || 'local';
+        backendInitialized = true;
+      }
     }
   };
 
-  const fetchGallery = async () => {
+  const fetchGallery = async (page = 1) => {
+    galleryPage = Math.max(1, page);
     galleryLoading = true;
     renderModalBody();
     try {
-      const params = new URLSearchParams({ limit: '36', offset: '0' });
+      const params = new URLSearchParams({ limit: '24', page: String(galleryPage) });
       if (searchQuery.trim()) params.set('search', searchQuery.trim());
       if (filterType) params.set('media_type', filterType);
       if (opts.backend) {
@@ -182,8 +195,13 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
       const res = await fetch(`/api/melodi_media/media?${params.toString()}`, { credentials: 'same-origin' });
       const payload = await res.json().catch(() => ({}));
       galleryItems = Array.isArray(payload.data) ? payload.data : [];
+      const meta = payload.meta || {};
+      galleryTotal = Number(meta.total ?? galleryItems.length);
+      galleryTotalPages = Math.max(1, Number(meta.total_pages ?? 1));
     } catch {
       galleryItems = [];
+      galleryTotal = 0;
+      galleryTotalPages = 1;
     } finally {
       galleryLoading = false;
       renderModalBody();
@@ -195,7 +213,7 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
     renderModalBody();
     try {
       const targetBackend = resolveConcreteBackend();
-      const params = new URLSearchParams({ backend: targetBackend, limit: '40' });
+      const params = new URLSearchParams({ backend: targetBackend, limit: '40', delimiter: '/' });
       if (explorerPrefix.trim()) params.set('prefix', explorerPrefix.trim());
       if (append && explorerNextCursor) params.set('cursor', explorerNextCursor);
 
@@ -315,6 +333,17 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
       const rowsHtml = explorerItems
         .map((obj, idx) => {
           const isBusy = importingRelPath === obj.relative_path;
+          if (obj.is_dir) {
+            return `
+              <div class="d-flex justify-content-between align-items-center gap-2 p-2 border rounded-3 bg-white">
+                <div class="d-flex align-items-center gap-2 min-w-0">
+                  <img src="/static_base_icons?name=folder_open&fill=%234f46e5" alt="" style="width:20px;height:20px;flex-shrink:0;" />
+                  <button type="button" class="btn btn-link btn-sm p-0 text-decoration-none fw-semibold text-truncate" data-mmw-open-dir="${esc(obj.relative_path)}">${esc(obj.filename)}/</button>
+                </div>
+                <button type="button" class="ds-btn ds-btn-outline ds-btn-sm flex-shrink-0" data-mmw-open-dir="${esc(obj.relative_path)}">Ouvrir</button>
+              </div>
+            `;
+          }
           return `
             <div class="d-flex flex-column flex-sm-row justify-content-between align-items-start align-items-sm-center gap-2 p-2 border rounded-3 bg-white">
               <div class="d-flex align-items-center gap-2 min-w-0">
@@ -349,6 +378,15 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
             : ''
         }
       `;
+
+      bodyEl.querySelectorAll<HTMLElement>('[data-mmw-open-dir]').forEach((el) => {
+        el.addEventListener('click', () => {
+          explorerPrefix = el.getAttribute('data-mmw-open-dir') || '';
+          const inp = modalOverlay.querySelector<HTMLInputElement>('[data-mmw-prefix]');
+          if (inp) inp.value = explorerPrefix;
+          fetchExplorer(false);
+        });
+      });
 
       bodyEl.querySelectorAll<HTMLButtonElement>('[data-mmw-import-idx]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -407,7 +445,20 @@ export function mountMediaPicker(container: HTMLElement, rawOpts: MediaPickerOpt
       })
       .join('');
 
-    bodyEl.innerHTML = `<div class="row g-2">${cardsHtml}</div>`;
+    const pagerHtml =
+      galleryTotalPages > 1
+        ? `<div class="d-flex justify-content-between align-items-center mt-3 pt-2 border-top small">
+             <span class="text-muted">Page ${galleryPage} / ${galleryTotalPages} (${galleryTotal} fichiers)</span>
+             <div class="d-flex gap-2">
+               <button type="button" class="ds-btn ds-btn-outline ds-btn-sm" data-mmw-prev ${galleryPage <= 1 ? 'disabled' : ''}>« Précédent</button>
+               <button type="button" class="ds-btn ds-btn-outline ds-btn-sm" data-mmw-next ${galleryPage >= galleryTotalPages ? 'disabled' : ''}>Suivant »</button>
+             </div>
+           </div>`
+        : '';
+
+    bodyEl.innerHTML = `<div class="row g-2">${cardsHtml}</div>${pagerHtml}`;
+    bodyEl.querySelector('[data-mmw-prev]')?.addEventListener('click', () => fetchGallery(galleryPage - 1));
+    bodyEl.querySelector('[data-mmw-next]')?.addEventListener('click', () => fetchGallery(galleryPage + 1));
     bodyEl.querySelectorAll<HTMLElement>('[data-mmw-pick-id]').forEach((card) => {
       card.addEventListener('click', () => {
         const id = card.getAttribute('data-mmw-pick-id');
