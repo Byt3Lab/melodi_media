@@ -1,2 +1,0 @@
-import{MelodiMediaPicker as o}from"./melodi-media-picker.js";const e={"melodi-media-picker":o,MelodiMediaPicker:o};typeof window<"u"&&(window.melodi=window.melodi||{},typeof window.melodi.registerComponents=="function"?window.melodi.registerComponents(e):window.melodi.components=Object.assign(window.melodi.components||{},e));var n=e;export{o as MelodiMediaPicker,n as default,e as melodiMediaComponents};
-//# sourceMappingURL=index.js.map

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.module import ApplicationModule, Permission
+from core.module import ApplicationModule, Perm
 from core.utils.url import _url
 from modules.melodi_media.components import media_picker_comp
 from modules.melodi_media.config import MediaTables
@@ -19,13 +19,12 @@ class MelodiMediaModule(ApplicationModule):
         super().__init__(name="melodi_media", router_name="melodi_media")
         self.media_service: MediaService | None = None
 
-    def _get_permissions(self) -> list[Permission]:
-        return [
-            Permission(self, "media:read", description="Consulter la médiathèque"),
-            Permission(self, "media:upload", description="Téléverser des fichiers médias"),
-            Permission(self, "media:manage", description="Modifier les métadonnées des médias"),
-            Permission(self, "media:delete", description="Supprimer des fichiers médias"),
-        ]
+    permissions = [
+        Perm("media:read", description="Consulter la médiathèque"),
+        Perm("media:upload", description="Téléverser des fichiers médias"),
+        Perm("media:manage", description="Modifier les métadonnées des médias"),
+        Perm("media:delete", description="Supprimer des fichiers médias"),
+    ]
 
     async def run_dev_migrations(self) -> None:
         from sqlalchemy import text
@@ -157,7 +156,6 @@ class MelodiMediaModule(ApplicationModule):
         )
 
     async def load(self) -> None:
-        self.permissions = self._get_permissions()
         self.media_service = MediaService(self)
 
         if getattr(getattr(self.app, "server", None), "app", None) and self.app.server.app.debug:
