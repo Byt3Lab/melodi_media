@@ -813,6 +813,15 @@ class MediaService:
         except Exception:
             return False
 
+    @staticmethod
+    async def _fetch_provider_metadata(app: Any, filename: str, path_dir: str, backend: str) -> dict[str, Any]:
+        """Lit les métadonnées stockées sur le provider (``x-amz-meta-*``, ``.meta.json``, etc.)."""
+        try:
+            meta = await asyncio.to_thread(app.storage.get_metadata, filename, path_dir, backend)
+            return meta if isinstance(meta, dict) else {}
+        except Exception:
+            return {}
+
     async def sync_provider(
         self,
         *,
@@ -823,7 +832,8 @@ class MediaService:
     ) -> dict[str, Any]:
         """
         Parcourt tous les objets d'un fournisseur (disque local, S3, MinIO, GCS...)
-        via `app.storage.list_objects()` et les synchronise dans `melodi_media`.
+        via `app.storage.list_objects()` et les synchronise dans `melodi_media`
+        en restaurant les métadonnées métier (`source_module`, `visibility`, `sha256`, `owner_id`).
         """
         app = getattr(self.module, "app", None)
         if not app or not getattr(app, "storage", None):
@@ -839,7 +849,9 @@ class MediaService:
         scanned = 0
         imported = 0
         already_tracked = 0
+        updated_existing = 0
         seen_paths: set[str] = set()
+        generic_sources = {"", "storage_sync", "storage_transfer", "core_storage"}
 
         while True:
             list_res = await app.storage.list_objects(
@@ -857,19 +869,64 @@ class MediaService:
                     seen_paths.add(obj.relative_path)
                     if obj.relative_path in existing_map:
                         already_tracked += 1
+                        existing = existing_map[obj.relative_path]
+                        current_src = str(existing.source_module or "").strip()
+                        if current_src in generic_sources or not existing.sha256:
+                            meta = await self._fetch_provider_metadata(app, obj.filename, obj.path_dir, target_backend)
+                            custom = meta.get("custom_metadata") if isinstance(meta.get("custom_metadata"), dict) else {}
+                            resolved_src = str(
+                                meta.get("source_module")
+                                or custom.get("source_module")
+                                or ""
+                            ).strip()
+                            patch_data: dict[str, Any] = {}
+                            if resolved_src and resolved_src not in generic_sources and current_src in generic_sources:
+                                patch_data["source_module"] = resolved_src
+                            resolved_sha = meta.get("sha256") or custom.get("sha256")
+                            if resolved_sha and not existing.sha256:
+                                patch_data["sha256"] = str(resolved_sha).strip()
+                            resolved_owner = meta.get("owner_id") or custom.get("owner_id")
+                            if resolved_owner and not existing.uploaded_by:
+                                patch_data["uploaded_by"] = str(resolved_owner).strip()
+                            raw_vis = meta.get("visibility") or custom.get("visibility")
+                            if raw_vis:
+                                desired_pub = str(raw_vis).strip().lower() == "public"
+                                if bool(existing.is_public) != desired_pub:
+                                    patch_data["is_public"] = desired_pub
+                            if patch_data:
+                                await self.repo.update_media(existing.id, patch_data)
+                                updated_existing += 1
                         continue
+
+                    meta = await self._fetch_provider_metadata(app, obj.filename, obj.path_dir, target_backend)
+                    custom = meta.get("custom_metadata") if isinstance(meta.get("custom_metadata"), dict) else {}
+                    resolved_src = str(
+                        meta.get("source_module")
+                        or custom.get("source_module")
+                        or "storage_sync"
+                    ).strip() or "storage_sync"
+                    raw_vis = str(meta.get("visibility") or custom.get("visibility") or "private").strip().lower()
+                    resolved_owner = meta.get("owner_id") or custom.get("owner_id") or uploaded_by
+                    resolved_sha = meta.get("sha256") or custom.get("sha256") or None
+
                     await self.register_from_storage_upload(
                         filename=obj.filename,
                         path_dir=obj.path_dir,
                         file_size=obj.file_size,
-                        mime_type=obj.mime_type,
+                        mime_type=obj.mime_type or meta.get("mime_type"),
                         storage_backend=target_backend,
+                        sha256=str(resolved_sha).strip() if resolved_sha else None,
                         original_filename=obj.filename,
                         folder=obj.path_dir.split("/")[0] if obj.path_dir else "synced",
-                        uploaded_by=uploaded_by,
-                        is_public=False,
-                        source_module="storage_sync",
-                        metadata={"synced_from_provider": True, "etag": obj.etag},
+                        title=meta.get("title") or custom.get("title") or None,
+                        alt_text=meta.get("alt_text") or custom.get("alt_text") or None,
+                        tags=meta.get("tags") or custom.get("tags") or None,
+                        uploaded_by=str(resolved_owner).strip() if resolved_owner else None,
+                        is_public=(raw_vis == "public"),
+                        source_module=resolved_src,
+                        source_entity_type=meta.get("source_entity_type") or custom.get("source_entity_type") or None,
+                        source_entity_id=meta.get("source_entity_id") or custom.get("source_entity_id") or None,
+                        metadata={"synced_from_provider": True, "etag": obj.etag or meta.get("etag")},
                     )
                     imported += 1
 
@@ -893,6 +950,7 @@ class MediaService:
             "scanned": scanned,
             "imported": imported,
             "already_tracked": already_tracked,
+            "updated": updated_existing,
             "pruned": pruned,
         }
 
@@ -1003,6 +1061,28 @@ class MediaService:
         except Exception:
             pass
 
+        src_meta = payload.get("source_metadata") if isinstance(payload.get("source_metadata"), dict) else {}
+        file_meta = file_info.get("metadata") if isinstance(file_info.get("metadata"), dict) else {}
+        generic_sources = {"", "storage_sync", "storage_transfer", "core_storage"}
+
+        resolved_source_module = None
+        if src_media and src_media.source_module and str(src_media.source_module).strip() not in generic_sources:
+            resolved_source_module = str(src_media.source_module).strip()
+        elif src_meta.get("source_module") and str(src_meta.get("source_module")).strip() not in generic_sources:
+            resolved_source_module = str(src_meta.get("source_module")).strip()
+        elif file_meta.get("source_module") and str(file_meta.get("source_module")).strip() not in generic_sources:
+            resolved_source_module = str(file_meta.get("source_module")).strip()
+        elif src_media and src_media.source_module:
+            resolved_source_module = str(src_media.source_module).strip()
+        else:
+            resolved_source_module = "storage_transfer"
+
+        resolved_owner = (
+            (src_media.uploaded_by if src_media and src_media.uploaded_by else None)
+            or src_meta.get("owner_id")
+            or file_meta.get("owner_id")
+        )
+
         return await self.register_from_storage_upload(
             filename=target_filename,
             path_dir=dst_dir,
@@ -1012,14 +1092,14 @@ class MediaService:
             sha256=sha256 or (src_media.sha256 if src_media else None),
             original_filename=(src_media.original_filename if src_media else target_filename),
             folder=(src_media.folder if src_media and src_media.folder else (dst_dir.split("/")[0] if dst_dir else "transferred")),
-            title=(src_media.title if src_media else None),
-            alt_text=(src_media.alt_text if src_media else None),
-            tags=(src_media.tags if src_media else None),
-            uploaded_by=(src_media.uploaded_by if src_media else None),
+            title=(src_media.title if src_media and src_media.title else (src_meta.get("title") or file_meta.get("title"))),
+            alt_text=(src_media.alt_text if src_media and src_media.alt_text else (src_meta.get("alt_text") or file_meta.get("alt_text"))),
+            tags=(src_media.tags if src_media and src_media.tags else (src_meta.get("tags") or file_meta.get("tags"))),
+            uploaded_by=str(resolved_owner).strip() if resolved_owner else None,
             is_public=is_public_val,
-            source_module=(src_media.source_module if src_media and src_media.source_module else "storage_transfer"),
-            source_entity_type=(src_media.source_entity_type if src_media else None),
-            source_entity_id=(src_media.source_entity_id if src_media else None),
+            source_module=resolved_source_module,
+            source_entity_type=(src_media.source_entity_type if src_media else src_meta.get("source_entity_type")),
+            source_entity_id=(src_media.source_entity_id if src_media else src_meta.get("source_entity_id")),
             source_reference=(src_media.source_reference if src_media else None),
             source_url=(src_media.source_url if src_media else None),
             metadata=cloned_meta,
